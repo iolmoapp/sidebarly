@@ -84,7 +84,6 @@ export const sidebarlySettingsSchema = z.object({
   showPinnedSection: z.boolean().default(true),
   showClosedSessions: z.boolean().default(true),
   dimClosedSessions: z.boolean().default(true),
-  showEmptyProjects: z.boolean().default(false),
   showBranchBadges: z.boolean().default(true),
   showDiffStats: z.boolean().default(true),
   showScripts: z.boolean().default(true),
@@ -98,7 +97,7 @@ export const DEFAULT_SIDEBARLY_SETTINGS: SidebarlySettings = sidebarlySettingsSc
 export const sidebarlySettings = defineSettings({
   id: "sidebar",
   scope: "device",
-  version: 5,
+  version: 6,
   schema: sidebarlySettingsSchema,
   migrate(raw) {
     if (!raw || typeof raw !== "object") return {};

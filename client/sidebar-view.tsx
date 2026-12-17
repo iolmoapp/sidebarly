@@ -1697,18 +1697,11 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
       });
     };
 
-    const archivedProjectIds = new Set<string>();
-    for (const w of archivedQuery.data?.workspaces ?? []) {
-      if (w.projectId) archivedProjectIds.add(w.projectId);
-    }
-
     const seen = new Set<string>();
     for (const ref of allProjectRefs) {
       if (hiddenSet.has(ref.key)) continue;
       const wsList = workspacesByProjectMap.get(ref.key) ?? [];
-      if (wsList.length === 0 && (!settings.showEmptyProjects || archivedProjectIds.has(ref.id))) {
-        continue;
-      }
+      if (wsList.length === 0) continue;
       seen.add(ref.key);
       pushProject(ref.key, ref, wsList);
     }
@@ -1774,9 +1767,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     workspacesByProjectMap,
     workspaceActiveTimes,
     settings.hiddenProjects,
-    settings.showEmptyProjects,
     settings.projectSort,
-    archivedQuery.data,
   ]);
 
   // Build Archived tree using the EXACT same 3-level hierarchy & ordering rules!

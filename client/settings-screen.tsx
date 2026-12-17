@@ -580,16 +580,6 @@ export function SidebarlySettingsScreen({ theme, layout }: PluginSurfaceProps) {
           p={p}
           onValueChange={(showDiffStats) => update((cur) => ({ ...cur, showDiffStats }))}
         />
-        <CardDivider p={p} />
-        <ToggleRow
-          label="Show empty projects"
-          hint="Display projects that currently have no workspaces."
-          value={settings.showEmptyProjects}
-          p={p}
-          onValueChange={(showEmptyProjects) =>
-            update((cur) => ({ ...cur, showEmptyProjects }))
-          }
-        />
       </CardSection>
 
       {settings.hiddenProjects.length > 0 ? (
