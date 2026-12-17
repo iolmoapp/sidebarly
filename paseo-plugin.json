@@ -1,0 +1,22 @@
+{
+  "id": "sidebarly",
+  "name": "Sidebarly",
+  "description": "True 3-level sidebar tree for Paseo (Projects → collapsible Workspaces → nested Sessions & Terminals) with synchronized top tabs, manual-move pins, full-text search, and a live Archived tree.",
+  "icon": "assets/icon.png",
+  "media": [
+    "assets/hero.png",
+    "assets/before-after.png",
+    "assets/search-and-sync.png"
+  ],
+  "requirements": {
+    "paseo": ">=0.21.5"
+  },
+  "build": [
+    [
+      "npm",
+      "ci",
+      "--omit=dev",
+      "--ignore-scripts"
+    ]
+  ]
+}

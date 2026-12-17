@@ -1,0 +1,448 @@
+import path from "node:path";
+import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
+import type {
+  ArchivedSessionItem,
+  ArchivedWorkspaceItem,
+  listArchivedRpc,
+  renameAgentRpc,
+  renameTerminalRpc,
+  restoreWorkspaceRpc,
+  searchContentRpc,
+} from "../shared/rpc";
+import { resolvePaseoHome, type LocalDaemonPool } from "./local-daemon";
+
+const MAX_ARCHIVED_WORKSPACE_PAGES = 3;
+const MAX_ARCHIVED_AGENT_PAGES = 5;
+const ARCHIVED_PAGE_SIZE = 200;
+const MAX_SEARCH_TERMS = 6;
+const MAX_TERMINALS_TO_SCAN = 40;
+const TERMINAL_CAPTURE_TIMEOUT_MS = 1500;
+
+interface SqliteStatement {
+  all(...params: unknown[]): Record<string, unknown>[];
+}
+
+interface SqliteDatabase {
+  prepare(sql: string): SqliteStatement;
+  close(): void;
+}
+
+interface SqliteModule {
+  DatabaseSync: new (filename: string, options?: { readOnly?: boolean }) => SqliteDatabase;
+}
+
+function escapeLike(term: string): string {
+  return term.replace(/\\/g, "\\\\").replace(/%/g, "\\%").replace(/_/g, "\\_");
+}
+
+function splitSearchTerms(rawQuery: string): string[] {
+  const parts = rawQuery
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean);
+  return [...new Set(parts)].slice(0, MAX_SEARCH_TERMS);
+}
+
+function fallbackProjectName(cwd: string): string {
+  const trimmed = cwd.trim();
+  if (!trimmed || trimmed === "/") return "/";
+  const parts = trimmed.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] ?? trimmed;
+}
+
+function maxIso(a: string | null | undefined, b: string | null | undefined): string {
+  const left = a ?? "";
+  const right = b ?? "";
+  return left >= right ? left : right;
+}
+
+function toIsoString(value: unknown): string | null {
+  if (typeof value === "string" && value.length > 0) return value;
+  if (value instanceof Date) return value.toISOString();
+  return null;
+}
+
+export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () => void) {
+  async function verifyOwnHost(hostId: string): Promise<void> {
+    const ownHostId = await pool.call(async (daemon) => {
+      return daemon.getLastServerInfoMessage()?.serverId ?? null;
+    });
+    if (!ownHostId || ownHostId !== hostId) {
+      throw new Error("Action is only available on this plugin's host.");
+    }
+  }
+
+  async function handleRenameAgent(
+    input: RpcInput<typeof renameAgentRpc>,
+  ): Promise<RpcOutput<typeof renameAgentRpc>> {
+    await verifyOwnHost(input.hostId);
+    const trimmed = input.name.trim();
+    if (!trimmed) throw new Error("Session name cannot be empty.");
+    await pool.call((daemon) => daemon.updateAgent(input.agentId, { name: trimmed }));
+    notifyArchivedChanged();
+    return { ok: true };
+  }
+
+  async function handleRenameTerminal(
+    input: RpcInput<typeof renameTerminalRpc>,
+  ): Promise<RpcOutput<typeof renameTerminalRpc>> {
+    await verifyOwnHost(input.hostId);
+    const trimmed = input.title.trim();
+    if (!trimmed) throw new Error("Terminal name cannot be empty.");
+    await pool.call((daemon) =>
+      daemon.renameTerminal({ terminalId: input.terminalId, title: trimmed }),
+    );
+    return { ok: true };
+  }
+
+  async function handleRestoreWorkspace(
+    input: RpcInput<typeof restoreWorkspaceRpc>,
+  ): Promise<RpcOutput<typeof restoreWorkspaceRpc>> {
+    await verifyOwnHost(input.hostId);
+    await pool.call((daemon) => daemon.restoreWorkspace(input.workspaceId));
+    notifyArchivedChanged();
+    return { ok: true };
+  }
+
+  async function handleListArchived(): Promise<RpcOutput<typeof listArchivedRpc>> {
+    return pool.call(async (daemon) => {
+      const hostId = daemon.getLastServerInfoMessage()?.serverId ?? null;
+
+      // 1. Active workspaces + projects for accurate metadata of archived agents in live workspaces.
+      const [activeWorkspacesRes, projectsRes] = await Promise.all([
+        daemon.fetchWorkspaces({ page: { limit: 500 } }).catch(() => null),
+        daemon.listProjects().catch(() => null),
+      ]);
+
+      const projectMetaById = new Map<string, { name: string; rootPath: string }>();
+      for (const proj of projectsRes?.projects ?? []) {
+        projectMetaById.set(proj.projectId, {
+          name: proj.projectDisplayName,
+          rootPath: proj.projectRootPath,
+        });
+      }
+
+      const activeWorkspaceById = new Map<
+        string,
+        {
+          workspaceId: string;
+          projectId: string;
+          projectName: string;
+          projectRootPath: string;
+          name: string;
+          branch: string | null;
+          createdAt: string | null;
+        }
+      >();
+
+      for (const ws of activeWorkspacesRes?.entries ?? []) {
+        const projMeta = projectMetaById.get(ws.projectId);
+        activeWorkspaceById.set(ws.id, {
+          workspaceId: ws.id,
+          projectId: ws.projectId,
+          projectName:
+            projMeta?.name ?? ws.projectDisplayName ?? fallbackProjectName(ws.workspaceDirectory),
+          projectRootPath: projMeta?.rootPath ?? ws.projectRootPath ?? ws.workspaceDirectory,
+          name: ws.title?.trim() || ws.name,
+          branch: ws.branch ?? null,
+          createdAt: toIsoString(ws.createdAt),
+        });
+      }
+
+      // 2. Paginate archived workspaces.
+      const archivedWorkspacesById = new Map<string, ArchivedWorkspaceItem>();
+      let wsBefore: { archivedAt: string; workspaceId: string } | undefined;
+      for (let page = 0; page < MAX_ARCHIVED_WORKSPACE_PAGES; page += 1) {
+        const res = await daemon
+          .listArchivedWorkspaces({
+            limit: ARCHIVED_PAGE_SIZE,
+            includeBackground: false,
+            ...(wsBefore ? { before: wsBefore } : {}),
+          })
+          .catch(() => null);
+        if (!res || res.workspaces.length === 0) break;
+        for (const ws of res.workspaces) {
+          if (archivedWorkspacesById.has(ws.workspaceId)) continue;
+          const projMeta = projectMetaById.get(ws.projectId);
+          archivedWorkspacesById.set(ws.workspaceId, {
+            workspaceId: ws.workspaceId,
+            projectId: ws.projectId,
+            projectName: projMeta?.name ?? ws.projectName,
+            projectRootPath: projMeta?.rootPath ?? "",
+            name: ws.name,
+            branch: ws.branch ?? null,
+            isWorkspaceArchived: true,
+            archivedAt: ws.archivedAt,
+            createdAt: ws.archivedAt,
+            lastActivityAt: ws.archivedAt,
+            sessions: [],
+          });
+        }
+        if (!res.hasMore) break;
+        const last = res.workspaces[res.workspaces.length - 1];
+        if (!last) break;
+        wsBefore = { archivedAt: last.archivedAt, workspaceId: last.workspaceId };
+      }
+
+      // 3. Paginate archived agents (covers both live workspaces and archived workspaces).
+      const seenAgentIds = new Set<string>();
+      const archivedSessionsByWs = new Map<string, ArchivedSessionItem[]>();
+      const fallbackProjectByWs = new Map<
+        string,
+        { projectId: string; projectName: string; projectRootPath: string }
+      >();
+      let cursor: string | undefined;
+
+      for (let page = 0; page < MAX_ARCHIVED_AGENT_PAGES; page += 1) {
+        const res = await daemon
+          .fetchAgents({
+            filter: { archivedOnly: true, includeBackground: false },
+            page: { limit: ARCHIVED_PAGE_SIZE, ...(cursor ? { cursor } : {}) },
+          })
+          .catch(() => null);
+        if (!res || res.entries.length === 0) break;
+
+        for (const entry of res.entries) {
+          const ag = entry.agent;
+          const archivedAt = toIsoString(ag.archivedAt);
+          if (!archivedAt || ag.background || seenAgentIds.has(ag.id)) continue;
+          seenAgentIds.add(ag.id);
+
+          const wsId = ag.workspaceId || `cwd:${ag.cwd}`;
+          const createdAt = toIsoString(ag.createdAt) ?? archivedAt;
+          const updatedAt = toIsoString(ag.updatedAt) ?? archivedAt;
+          const lastUserAt = toIsoString(ag.lastUserMessageAt);
+          const lastActivityAt = maxIso(updatedAt, lastUserAt) || archivedAt;
+          const parentAgentId =
+            typeof ag.labels?.["paseo.parent-agent-id"] === "string"
+              ? ag.labels["paseo.parent-agent-id"]
+              : null;
+
+          if (!fallbackProjectByWs.has(wsId) && entry.project) {
+            const proj = entry.project as {
+              projectId?: string;
+              projectDisplayName?: string;
+              projectRootPath?: string;
+            };
+            if (proj.projectId && proj.projectDisplayName) {
+              fallbackProjectByWs.set(wsId, {
+                projectId: proj.projectId,
+                projectName: proj.projectDisplayName,
+                projectRootPath: proj.projectRootPath ?? ag.cwd,
+              });
+            }
+          }
+
+          const item: ArchivedSessionItem = {
+            id: ag.id,
+            workspaceId: wsId,
+            title: ag.title ?? null,
+            provider: ag.provider,
+            createdAt,
+            updatedAt,
+            lastActivityAt,
+            archivedAt,
+            parentAgentId,
+            cwd: ag.cwd,
+          };
+
+          const list = archivedSessionsByWs.get(wsId) ?? [];
+          list.push(item);
+          archivedSessionsByWs.set(wsId, list);
+        }
+
+        if (!res.pageInfo?.hasMore || !res.pageInfo.nextCursor) break;
+        cursor = res.pageInfo.nextCursor;
+      }
+
+      // 4. Merge archived sessions into their workspaces (archived workspaces, active workspaces, or cwd fallback).
+      const workspacesMap = new Map<string, ArchivedWorkspaceItem>(archivedWorkspacesById);
+
+      for (const [wsId, sessions] of archivedSessionsByWs) {
+        const latestActivity = sessions.reduce(
+          (acc, s) => maxIso(acc, maxIso(s.lastActivityAt, s.archivedAt)),
+          "",
+        );
+        const earliestCreated = sessions.reduce(
+          (acc, s) => (acc === "" || s.createdAt < acc ? s.createdAt : acc),
+          "",
+        );
+
+        const existing = workspacesMap.get(wsId);
+        if (existing) {
+          workspacesMap.set(wsId, {
+            ...existing,
+            createdAt: earliestCreated || existing.createdAt,
+            lastActivityAt: maxIso(existing.lastActivityAt, latestActivity),
+            sessions,
+          });
+          continue;
+        }
+
+        const activeWs = activeWorkspaceById.get(wsId);
+        if (activeWs) {
+          workspacesMap.set(wsId, {
+            workspaceId: wsId,
+            projectId: activeWs.projectId,
+            projectName: activeWs.projectName,
+            projectRootPath: activeWs.projectRootPath,
+            name: activeWs.name,
+            branch: activeWs.branch,
+            isWorkspaceArchived: false,
+            archivedAt: null,
+            createdAt: activeWs.createdAt ?? (earliestCreated || null),
+            lastActivityAt: latestActivity,
+            sessions,
+          });
+          continue;
+        }
+
+        const fallbackProj = fallbackProjectByWs.get(wsId);
+        const sampleCwd = sessions[0]?.cwd ?? "/";
+        const projName = fallbackProj?.projectName ?? fallbackProjectName(sampleCwd);
+        workspacesMap.set(wsId, {
+          workspaceId: wsId,
+          projectId: fallbackProj?.projectId ?? `cwd:${sampleCwd}`,
+          projectName: projName,
+          projectRootPath: fallbackProj?.projectRootPath ?? sampleCwd,
+          name: projName,
+          branch: null,
+          isWorkspaceArchived: true,
+          archivedAt: latestActivity || null,
+          createdAt: earliestCreated || null,
+          lastActivityAt: latestActivity,
+          sessions,
+        });
+      }
+
+      return {
+        hostId,
+        workspaces: [...workspacesMap.values()],
+      };
+    }, 20_000);
+  }
+
+  async function searchChatsSqlite(terms: readonly string[]): Promise<string[]> {
+    if (terms.length === 0) return [];
+    let sqlite: SqliteModule;
+    try {
+      const moduleName = "node:sqlite";
+      sqlite = (await import(moduleName)) as unknown as SqliteModule;
+    } catch {
+      return [];
+    }
+
+    const dbPath = path.join(resolvePaseoHome(), "paseo.db");
+    let db: SqliteDatabase | null = null;
+    try {
+      db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
+      const clauses: string[] = [];
+      const params: string[] = [];
+
+      // Each word must match either message text in timeline_rows or streamed chunks in timeline_text.
+      for (const term of terms) {
+        const pattern = `%${escapeLike(term)}%`;
+        clauses.push(`(
+          EXISTS (
+            SELECT 1 FROM timeline_rows r
+            WHERE r.scope_id = s.id
+              AND r.retired_by IS NULL
+              AND r.item_type IN ('user_message', 'assistant_message', 'error', 'plugin')
+              AND LOWER(COALESCE(
+                json_extract(r.row, '$.item.text'),
+                json_extract(r.row, '$.item.message'),
+                ''
+              )) LIKE ? ESCAPE '\\'
+          )
+          OR EXISTS (
+            SELECT 1 FROM timeline_text t
+            JOIN timeline_rows r ON r.scope_id = t.scope_id AND r.seq_start = t.seq_start
+            WHERE t.scope_id = s.id
+              AND r.retired_by IS NULL
+              AND r.item_type IN ('user_message', 'assistant_message', 'error', 'plugin')
+              AND LOWER(t.text_json) LIKE ? ESCAPE '\\'
+          )
+        )`);
+        params.push(pattern, pattern);
+      }
+
+      const sql = `
+        SELECT DISTINCT s.agent_id
+        FROM timeline_scopes s
+        WHERE s.subagent_id IS NULL AND ${clauses.join(" AND ")}
+      `;
+      const rows = db.prepare(sql).all(...params);
+      return rows
+        .map((row) => row.agent_id)
+        .filter((id): id is string => typeof id === "string" && id.length > 0);
+    } catch {
+      return [];
+    } finally {
+      try {
+        db?.close();
+      } catch {
+        // Ignore close errors on read-only DB handle.
+      }
+    }
+  }
+
+  async function searchTerminalsContent(
+    terminalIds: readonly string[],
+    terms: readonly string[],
+  ): Promise<string[]> {
+    if (terminalIds.length === 0 || terms.length === 0) return [];
+    const ids = [...new Set(terminalIds)].slice(0, MAX_TERMINALS_TO_SCAN);
+
+    const matched: string[] = [];
+    await pool
+      .call(async (daemon) => {
+        await Promise.all(
+          ids.map(async (terminalId) => {
+            try {
+              const res = await Promise.race([
+                daemon.captureTerminal(terminalId, { stripAnsi: true }),
+                new Promise<null>((resolve) =>
+                  setTimeout(() => resolve(null), TERMINAL_CAPTURE_TIMEOUT_MS),
+                ),
+              ]);
+              if (!res || !Array.isArray(res.lines)) return;
+              const joined = res.lines.join("\n").toLowerCase();
+              if (terms.every((t) => joined.includes(t))) {
+                matched.push(terminalId);
+              }
+            } catch {
+              // Terminal may have closed or belong to another host.
+            }
+          }),
+        );
+      }, 6000)
+      .catch(() => {});
+
+    return matched;
+  }
+
+  async function handleSearchContent(
+    input: RpcInput<typeof searchContentRpc>,
+  ): Promise<RpcOutput<typeof searchContentRpc>> {
+    const terms = splitSearchTerms(input.query);
+    if (terms.length === 0) {
+      return { agentIds: [], terminalIds: [] };
+    }
+
+    const [agentIds, terminalIds] = await Promise.all([
+      searchChatsSqlite(terms),
+      searchTerminalsContent(input.terminalIds, terms),
+    ]);
+
+    return { agentIds, terminalIds };
+  }
+
+  return {
+    handleRenameAgent,
+    handleRenameTerminal,
+    handleRestoreWorkspace,
+    handleListArchived,
+    handleSearchContent,
+  };
+}

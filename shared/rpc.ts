@@ -1,0 +1,90 @@
+import { defineRpc, defineSubscription } from "@getpaseo/plugin";
+import { z } from "zod";
+
+export const archivedSessionSchema = z.object({
+  id: z.string(),
+  workspaceId: z.string(),
+  title: z.string().nullable(),
+  provider: z.string(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  lastActivityAt: z.string(),
+  archivedAt: z.string(),
+  parentAgentId: z.string().nullable(),
+  cwd: z.string(),
+});
+
+export type ArchivedSessionItem = z.infer<typeof archivedSessionSchema>;
+
+export const archivedWorkspaceSchema = z.object({
+  workspaceId: z.string(),
+  projectId: z.string(),
+  projectName: z.string(),
+  projectRootPath: z.string(),
+  name: z.string(),
+  branch: z.string().nullable(),
+  isWorkspaceArchived: z.boolean(),
+  archivedAt: z.string().nullable(),
+  createdAt: z.string().nullable(),
+  lastActivityAt: z.string(),
+  sessions: z.array(archivedSessionSchema),
+});
+
+export type ArchivedWorkspaceItem = z.infer<typeof archivedWorkspaceSchema>;
+
+export const listArchivedRpc = defineRpc({
+  name: "sidebarly.archived.list",
+  input: z.object({}),
+  output: z.object({
+    hostId: z.string().nullable(),
+    workspaces: z.array(archivedWorkspaceSchema),
+  }),
+});
+
+export const renameAgentRpc = defineRpc({
+  name: "sidebarly.agent.rename",
+  input: z.object({
+    hostId: z.string(),
+    agentId: z.string(),
+    name: z.string().min(1).max(120),
+  }),
+  output: z.object({ ok: z.literal(true) }),
+});
+
+export const renameTerminalRpc = defineRpc({
+  name: "sidebarly.terminal.rename",
+  input: z.object({
+    hostId: z.string(),
+    terminalId: z.string(),
+    title: z.string().min(1).max(120),
+  }),
+  output: z.object({ ok: z.literal(true) }),
+});
+
+export const restoreWorkspaceRpc = defineRpc({
+  name: "sidebarly.workspace.restore",
+  input: z.object({
+    hostId: z.string(),
+    workspaceId: z.string(),
+  }),
+  output: z.object({ ok: z.literal(true) }),
+});
+
+export const searchContentRpc = defineRpc({
+  name: "sidebarly.search.content",
+  input: z.object({
+    query: z.string().min(1),
+    includeArchived: z.boolean(),
+    terminalIds: z.array(z.string()),
+  }),
+  output: z.object({
+    agentIds: z.array(z.string()),
+    terminalIds: z.array(z.string()),
+  }),
+});
+
+export const archivedChangedSub = defineSubscription({
+  name: "sidebarly.archived.changed",
+  input: z.object({}),
+  event: z.object({ rev: z.number() }),
+});

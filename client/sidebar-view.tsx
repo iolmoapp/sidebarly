@@ -1,0 +1,2269 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Pressable, Text, View, type TextInput as NativeTextInput } from "react-native";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  useActionHandler,
+  useAgents,
+  useHosts,
+  usePaseo,
+  useProjects,
+  useRpc,
+  useSubscription,
+  useWorkspaces,
+  type AgentRef,
+  type PluginSidebarViewProps,
+  type ProjectRef,
+  type TerminalRef,
+  type WorkspaceRef,
+} from "@getpaseo/plugin/client";
+import type { PluginWorkspaceSnapshot, WorkspaceIndicator } from "@getpaseo/plugin";
+import {
+  Icon,
+  ScrollView,
+  Shortcut,
+  TextInput,
+  copyText,
+  useToast,
+} from "@getpaseo/plugin/client/ui";
+import {
+  archivedChangedSub,
+  listArchivedRpc,
+  renameAgentRpc,
+  renameTerminalRpc,
+  restoreWorkspaceRpc,
+  searchContentRpc,
+  type ArchivedSessionItem,
+  type ArchivedWorkspaceItem,
+} from "../shared/rpc";
+import type { ManualTabPin, SortMode, WorkspaceManualTabPins } from "../shared/settings";
+import {
+  ConfirmActionModal,
+  ContextMenuHost,
+  RenameModal,
+  type ConfirmDialogState,
+  type ContextMenuItem,
+  type ContextMenuState,
+  type RenameDialogState,
+} from "./context-menu";
+import { QuickControlsPopover, type QuickControlsAnchor } from "./quick-popover";
+import {
+  computeSyncedOrder,
+  sortTabItemsByRule,
+  tabItemKeyForAgent,
+  tabItemKeyForTerminal,
+  useWorkspaceTabSync,
+  type SortableTabMeta,
+} from "./tab-order";
+import {
+  EMPTY_TERMINALS,
+  TerminalBridge,
+  mergeHostTerminalMaps,
+  type TerminalEntry,
+  type WorkspaceTerminalMap,
+} from "./terminal-store";
+import { buildGeometry, buildPalette } from "./theme";
+import {
+  ArchivedSessionRow,
+  ArchivedWorkspaceRow,
+  ProjectHeaderRow,
+  SectionHeaderRow,
+  SessionRow,
+  TerminalRow,
+  WorkspaceGroupRow,
+  urgencyRank,
+  workspaceIndicatorToUrgency,
+  type RowUrgency,
+} from "./tree-rows";
+import { useSidebarlyPrefs } from "./use-prefs";
+import { useFocusedTab, useSidebarlyHost } from "./workspace-layout";
+
+const UNGROUPED_PROJECT_KEY = "__sidebarly_ungrouped__";
+const PINNED_SECTION_KEY = "__sidebarly_pinned__";
+const KEY_SEP = "\u0000";
+const EMPTY_TERM_ENTRIES: readonly TerminalEntry[] = [];
+const EMPTY_WS_PINS: WorkspaceManualTabPins = {};
+const ARCHIVED_WS_PAGE_SIZE = 25;
+const CONTENT_SEARCH_DEBOUNCE_MS = 200;
+
+export const FOCUS_SEARCH_ACTION_ID = "focus-search";
+export const SETTINGS_SCREEN_ID = "settings";
+
+interface AgentMetaEntry extends SortableTabMeta {
+  readonly ref: AgentRef;
+  readonly workspaceKey: string;
+  readonly parentAgentKey: string | null;
+}
+
+type UnifiedRow =
+  | {
+      readonly kind: "session";
+      readonly itemKey: string;
+      readonly ref: AgentRef;
+      readonly depth: number;
+      readonly canManualPin: boolean;
+    }
+  | {
+      readonly kind: "terminal";
+      readonly itemKey: string;
+      readonly ref: TerminalRef;
+      readonly depth: 2;
+    };
+
+interface ArchivedSessionTreeEntry {
+  readonly item: ArchivedSessionItem;
+  readonly depth: number;
+}
+
+interface ArchivedProjectGroup {
+  readonly projectId: string;
+  readonly projectName: string;
+  readonly projectRootPath: string;
+  readonly projectRef: ProjectRef | null;
+  readonly createdAt: string;
+  readonly lastActivityAt: string;
+  readonly workspaces: readonly (ArchivedWorkspaceItem & {
+    readonly visibleSessions: readonly ArchivedSessionTreeEntry[];
+  })[];
+}
+
+function toggleKeyInList(list: readonly string[], key: string): string[] {
+  return list.includes(key) ? list.filter((item) => item !== key) : [...list, key];
+}
+
+function matchesAllWords(text: string, words: readonly string[]): boolean {
+  if (words.length === 0) return true;
+  const lower = text.toLowerCase();
+  return words.every((word) => lower.includes(word));
+}
+
+function sortArchivedSessions(
+  sessions: readonly ArchivedSessionItem[],
+  mode: SortMode,
+): ArchivedSessionItem[] {
+  return [...sessions].sort((a, b) => {
+    if (mode === "name") {
+      const aTitle = (a.title?.trim() || "Untitled session").toLowerCase();
+      const bTitle = (b.title?.trim() || "Untitled session").toLowerCase();
+      return aTitle.localeCompare(bTitle);
+    }
+    if (mode === "recent") {
+      return b.lastActivityAt.localeCompare(a.lastActivityAt);
+    }
+    return a.createdAt.localeCompare(b.createdAt);
+  });
+}
+
+function buildArchivedSessionTree(
+  sessions: readonly ArchivedSessionItem[],
+  mode: SortMode,
+  filterIds: ReadonlySet<string> | null,
+): ArchivedSessionTreeEntry[] {
+  const sorted = sortArchivedSessions(sessions, mode);
+  const allIds = new Set(sorted.map((s) => s.id));
+  const parentById = new Map<string, string | null>();
+  const childrenByParent = new Map<string, ArchivedSessionItem[]>();
+  const roots: ArchivedSessionItem[] = [];
+
+  for (const item of sorted) {
+    parentById.set(item.id, item.parentAgentId);
+    if (item.parentAgentId && allIds.has(item.parentAgentId)) {
+      const list = childrenByParent.get(item.parentAgentId) ?? [];
+      list.push(item);
+      childrenByParent.set(item.parentAgentId, list);
+    } else {
+      roots.push(item);
+    }
+  }
+
+  let visibleIds: Set<string> | null = null;
+  if (filterIds !== null) {
+    visibleIds = new Set<string>();
+    for (const id of filterIds) {
+      if (!allIds.has(id)) continue;
+      let cursor: string | null = id;
+      const guard = new Set<string>();
+      while (cursor && allIds.has(cursor) && !guard.has(cursor)) {
+        guard.add(cursor);
+        visibleIds.add(cursor);
+        cursor = parentById.get(cursor) ?? null;
+      }
+    }
+  }
+
+  const out: ArchivedSessionTreeEntry[] = [];
+  const visited = new Set<string>();
+
+  const walk = (list: readonly ArchivedSessionItem[], depth: number) => {
+    for (const item of list) {
+      if (visited.has(item.id)) continue;
+      if (visibleIds !== null && !visibleIds.has(item.id)) continue;
+      visited.add(item.id);
+      out.push({ item, depth });
+      const nested = childrenByParent.get(item.id);
+      if (nested && nested.length > 0) walk(nested, depth + 1);
+    }
+  };
+
+  walk(roots, 2);
+  for (const item of sorted) {
+    if (visited.has(item.id)) continue;
+    if (visibleIds !== null && !visibleIds.has(item.id)) continue;
+    visited.add(item.id);
+    out.push({ item, depth: 2 });
+  }
+  return out;
+}
+
+export function SidebarlyView(view: PluginSidebarViewProps) {
+  const { theme, layout, active, navigation, dismiss } = view;
+  const paseo = usePaseo();
+  const toast = useToast();
+  const hosts = useHosts();
+  const queryClient = useQueryClient();
+  const { workspaceLayout, openScreen, openSettings } = useSidebarlyHost();
+  const { settings, update } = useSidebarlyPrefs();
+
+  const listArchived = useRpc(listArchivedRpc);
+  const renameAgent = useRpc(renameAgentRpc);
+  const renameTerminal = useRpc(renameTerminalRpc);
+  const restoreWorkspace = useRpc(restoreWorkspaceRpc);
+  const searchContent = useRpc(searchContentRpc);
+
+  const p = useMemo(() => buildPalette(theme), [theme]);
+  const g = useMemo(
+    () => buildGeometry(theme, settings.density, layout.compact),
+    [theme, settings.density, layout.compact],
+  );
+
+  const [searchText, setSearchText] = useState("");
+  const [searchFocused, setSearchFocused] = useState(false);
+  const searchInputRef = useRef<NativeTextInput | null>(null);
+  const trimmedQuery = searchText.trim();
+  const query = trimmedQuery.toLowerCase();
+  const queryWords = useMemo(() => query.split(/\s+/).filter(Boolean), [query]);
+  const isSearching = queryWords.length > 0;
+
+  useActionHandler(FOCUS_SEARCH_ACTION_ID, () => {
+    if (!settings.showSearchBar) {
+      update((cur) => ({ ...cur, showSearchBar: true }));
+    }
+    searchInputRef.current?.focus();
+  });
+
+  // Quick controls popover (search scope, include archived, 3-level sort, full settings).
+  const [popoverOpen, setPopoverOpen] = useState(false);
+  const [popoverAnchor, setPopoverAnchor] = useState<QuickControlsAnchor>({
+    right: 268,
+    bottom: 90,
+  });
+  const sortButtonRef = useRef<View | null>(null);
+
+  const openQuickPopover = useCallback(() => {
+    const node = sortButtonRef.current as
+      | (View & {
+          measureInWindow?(
+            cb: (x: number, y: number, width: number, height: number) => void,
+          ): void;
+        })
+      | null;
+    if (node && typeof node.measureInWindow === "function") {
+      node.measureInWindow((x, y, width, height) => {
+        if (width > 0 || height > 0) {
+          setPopoverAnchor({ right: x + width, bottom: y + height });
+        }
+        setPopoverOpen(true);
+      });
+    } else {
+      setPopoverOpen(true);
+    }
+  }, []);
+
+  const openFullSettings = useCallback(() => {
+    if (openScreen) {
+      openScreen({ screenId: SETTINGS_SCREEN_ID });
+    } else if (openSettings) {
+      openSettings(SETTINGS_SCREEN_ID);
+    }
+  }, [openScreen, openSettings]);
+
+  const [menu, setMenu] = useState<ContextMenuState | null>(null);
+  const [renameDialog, setRenameDialog] = useState<RenameDialogState | null>(null);
+  const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState | null>(null);
+  const [expandedArchivedWs, setExpandedArchivedWs] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+
+  // Per-host terminal storage fed by ErrorBoundary-isolated TerminalBridge.
+  const hostAllTerminalsRef = useRef(new Map<string, WorkspaceTerminalMap>());
+  const hostTitleMatchTermsRef = useRef(new Map<string, readonly string[]>());
+  const [allTerminalsByWs, setAllTerminalsByWs] = useState<WorkspaceTerminalMap>(EMPTY_TERMINALS);
+  const [terminalTitleMatchIds, setTerminalTitleMatchIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+
+  const handleHostTerminalUpdate = useCallback(
+    (hostId: string, allMap: WorkspaceTerminalMap, titleMatchIds: readonly string[]) => {
+      if (allMap.size === 0) hostAllTerminalsRef.current.delete(hostId);
+      else hostAllTerminalsRef.current.set(hostId, allMap);
+
+      if (titleMatchIds.length === 0) hostTitleMatchTermsRef.current.delete(hostId);
+      else hostTitleMatchTermsRef.current.set(hostId, titleMatchIds);
+
+      setAllTerminalsByWs(mergeHostTerminalMaps(hostAllTerminalsRef.current));
+      const nextMatches = new Set<string>();
+      for (const ids of hostTitleMatchTermsRef.current.values()) {
+        for (const id of ids) nextMatches.add(id);
+      }
+      setTerminalTitleMatchIds(nextMatches);
+    },
+    [],
+  );
+
+  const handleHostUnsupported = useCallback((hostId: string) => {
+    hostAllTerminalsRef.current.delete(hostId);
+    hostTitleMatchTermsRef.current.delete(hostId);
+    setAllTerminalsByWs(mergeHostTerminalMaps(hostAllTerminalsRef.current));
+    const nextMatches = new Set<string>();
+    for (const ids of hostTitleMatchTermsRef.current.values()) {
+      for (const id of ids) nextMatches.add(id);
+    }
+    setTerminalTitleMatchIds(nextMatches);
+  }, []);
+
+  const allOpenTerminalIds = useMemo(() => {
+    const ids: string[] = [];
+    for (const entries of allTerminalsByWs.values()) {
+      for (const entry of entries) ids.push(entry.ref.id);
+    }
+    return ids;
+  }, [allTerminalsByWs]);
+
+  const onlineHostIds = useMemo(
+    () => hosts.filter((h) => h.status === "online").map((h) => h.serverId),
+    [hosts],
+  );
+  const hostLabelById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const host of hosts) map.set(host.serverId, host.label);
+    return map;
+  }, [hosts]);
+  const multiHost = onlineHostIds.length > 1;
+
+  // Archived data query + live daemon subscription invalidation.
+  const [archivedRev, setArchivedRev] = useState(0);
+  useSubscription(archivedChangedSub, {}, (event) => {
+    setArchivedRev(event.rev);
+  });
+
+  const archivedQuery = useQuery({
+    queryKey: ["sidebarly", "archived", archivedRev],
+    queryFn: () => listArchived({}),
+    staleTime: 15_000,
+  });
+
+  const invalidateArchived = useCallback(() => {
+    void queryClient.invalidateQueries({ queryKey: ["sidebarly", "archived"] });
+  }, [queryClient]);
+
+  // Debounced full-text content search (only runs when searchScope === "content" and user typed a query).
+  const [debouncedQuery, setDebouncedQuery] = useState("");
+  useEffect(() => {
+    if (!isSearching || settings.searchScope !== "content") {
+      setDebouncedQuery("");
+      return;
+    }
+    const timer = setTimeout(() => setDebouncedQuery(trimmedQuery), CONTENT_SEARCH_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  }, [isSearching, settings.searchScope, trimmedQuery]);
+
+  const terminalScanKey = useMemo(() => allOpenTerminalIds.join(","), [allOpenTerminalIds]);
+  const contentSearchQuery = useQuery({
+    queryKey: [
+      "sidebarly",
+      "content-search",
+      debouncedQuery,
+      settings.searchIncludeArchived,
+      terminalScanKey,
+    ],
+    queryFn: () =>
+      searchContent({
+        query: debouncedQuery,
+        includeArchived: settings.searchIncludeArchived,
+        terminalIds: allOpenTerminalIds,
+      }),
+    enabled: settings.searchScope === "content" && debouncedQuery.length > 0,
+    staleTime: 10_000,
+  });
+
+  const contentMatchedAgentIds = useMemo(
+    () => new Set(contentSearchQuery.data?.agentIds ?? []),
+    [contentSearchQuery.data],
+  );
+  const contentMatchedTerminalIds = useMemo(
+    () => new Set(contentSearchQuery.data?.terminalIds ?? []),
+    [contentSearchQuery.data],
+  );
+  const isContentSearching =
+    settings.searchScope === "content" &&
+    isSearching &&
+    (debouncedQuery !== trimmedQuery || contentSearchQuery.isFetching);
+
+  // Track active tab in the focused workspace to highlight terminals accurately.
+  const focusedTab = useFocusedTab(active.workspace);
+  const activeWorkspaceKey = active.workspace?.key ?? null;
+  const activeTerminalId =
+    focusedTab?.panelId === "paseo/terminal" ? focusedTab.terminalId : null;
+  const activeNonSessionTab =
+    focusedTab !== null &&
+    focusedTab.panelId !== "paseo/agent" &&
+    focusedTab.panelId !== "paseo/terminal";
+  const activeAgentKey =
+    activeTerminalId !== null || activeNonSessionTab ? null : (active.agent?.key ?? null);
+
+  // 1. Projects
+  const allProjectRefs = useProjects({ orderBy: ["displayName", "asc"] });
+  const projectRefById = useMemo(() => {
+    const map = new Map<string, ProjectRef>();
+    for (const ref of allProjectRefs) map.set(ref.id, ref);
+    return map;
+  }, [allProjectRefs]);
+
+  // 2. Workspaces (grouped by project, sorted per user preference)
+  const workspaceComparator = useCallback(
+    (a: PluginWorkspaceSnapshot, b: PluginWorkspaceSnapshot) => {
+      const aPinned = a.pinnedAt !== null;
+      const bPinned = b.pinnedAt !== null;
+      if (aPinned !== bPinned) return aPinned ? -1 : 1;
+
+      if (settings.workspaceSort === "name") {
+        const aName = (a.title?.trim() || a.name).toLowerCase();
+        const bName = (b.title?.trim() || b.name).toLowerCase();
+        return aName.localeCompare(bName);
+      }
+      if (settings.workspaceSort === "created") {
+        return (a.createdAt ?? "").localeCompare(b.createdAt ?? "");
+      }
+      const aTime = a.lastPromptAt ?? a.createdAt ?? "";
+      const bTime = b.lastPromptAt ?? b.createdAt ?? "";
+      if (aTime !== bTime) return bTime.localeCompare(aTime);
+      return (a.title?.trim() || a.name).localeCompare(b.title?.trim() || b.name);
+    },
+    [settings.workspaceSort],
+  );
+
+  const workspaceGroups = useWorkspaces({
+    where: (ws) => !ws.background,
+    orderBy: workspaceComparator,
+    groupBy: (ws) => ws.project?.key ?? UNGROUPED_PROJECT_KEY,
+  });
+
+  const projectCreatedGroups = useWorkspaces({
+    where: (ws) => !ws.background,
+    orderBy: ["createdAt", "asc"],
+    groupBy: (ws) => ws.project?.key ?? UNGROUPED_PROJECT_KEY,
+  });
+
+  const pinnedWorkspaces = useWorkspaces({
+    where: (ws) => !ws.background && ws.pinnedAt !== null,
+    orderBy: ["pinnedAt", "desc"],
+  });
+
+  const urgentProjectGroups = useWorkspaces({
+    where: (ws) => !ws.background && ws.indicator !== "done",
+    orderBy: (a, b) =>
+      urgencyRank(workspaceIndicatorToUrgency(b.indicator)) -
+      urgencyRank(workspaceIndicatorToUrgency(a.indicator)),
+    groupBy: (ws) => ({
+      key: ws.project?.key ?? UNGROUPED_PROJECT_KEY,
+      title: ws.indicator,
+    }),
+  });
+
+  const projectUrgencyMap = useMemo(() => {
+    const map = new Map<string, RowUrgency>();
+    for (const group of urgentProjectGroups) {
+      if (group.title) {
+        map.set(group.key, workspaceIndicatorToUrgency(group.title as WorkspaceIndicator));
+      }
+    }
+    return map;
+  }, [urgentProjectGroups]);
+
+  // 3. Agents (recency rank + per-agent sort metadata for unified Tabs ordering with terminals)
+  const agentRecencyGroups = useAgents({
+    where: (a) => !a.background,
+    orderBy: ["lastActivityAt", "desc"],
+    groupBy: (a) => a.workspace.key,
+  });
+
+  const workspaceRecencyRank = useMemo(() => {
+    const rank = new Map<string, number>();
+    agentRecencyGroups.forEach((group, idx) => rank.set(group.key, idx));
+    return rank;
+  }, [agentRecencyGroups]);
+
+  const agentMetaGroups = useAgents({
+    where: (a) => !a.background && (settings.showClosedSessions || a.status !== "closed"),
+    orderBy: ["createdAt", "asc"],
+    groupBy: (a) => ({
+      key: a.ref.key,
+      title: [
+        a.workspace.key,
+        a.parentAgent?.key ?? "",
+        a.createdAt,
+        a.lastActivityAt,
+        (a.title?.trim() || "Untitled session").toLowerCase(),
+      ].join(KEY_SEP),
+    }),
+  });
+
+  const titleMatchingAgentRefs = useAgents({
+    where: (a) => {
+      if (a.background) return false;
+      if (!settings.showClosedSessions && a.status === "closed") return false;
+      if (!isSearching) return false;
+      return matchesAllWords(a.title ?? "", queryWords);
+    },
+  });
+
+  // Index per-workspace agent entries + parent relationships.
+  const workspaceAgentIndex = useMemo(() => {
+    const byWs = new Map<
+      string,
+      {
+        entries: AgentMetaEntry[];
+        allAgentKeys: Set<string>;
+        parentByAgentKey: Map<string, string | null>;
+        childrenByParentKey: Map<string, AgentMetaEntry[]>;
+      }
+    >();
+
+    for (const group of agentMetaGroups) {
+      const ref = group.items[0];
+      if (!ref || !group.title) continue;
+      const [
+        workspaceKey = "",
+        parentRaw = "",
+        createdAt = "",
+        lastActivityAt = "",
+        sortTitle = "",
+      ] = group.title.split(KEY_SEP);
+      if (!workspaceKey) continue;
+
+      const entry: AgentMetaEntry = {
+        ref,
+        itemKey: tabItemKeyForAgent(ref.id),
+        workspaceKey,
+        parentAgentKey: parentRaw || null,
+        createdAt,
+        lastActivityAt,
+        sortTitle,
+      };
+
+      let ws = byWs.get(workspaceKey);
+      if (!ws) {
+        ws = {
+          entries: [],
+          allAgentKeys: new Set(),
+          parentByAgentKey: new Map(),
+          childrenByParentKey: new Map(),
+        };
+        byWs.set(workspaceKey, ws);
+      }
+      ws.entries.push(entry);
+      ws.allAgentKeys.add(ref.key);
+      ws.parentByAgentKey.set(ref.key, entry.parentAgentKey);
+    }
+
+    for (const ws of byWs.values()) {
+      for (const entry of ws.entries) {
+        if (entry.parentAgentKey && ws.allAgentKeys.has(entry.parentAgentKey)) {
+          const list = ws.childrenByParentKey.get(entry.parentAgentKey) ?? [];
+          list.push(entry);
+          ws.childrenByParentKey.set(entry.parentAgentKey, list);
+        }
+      }
+    }
+
+    return byWs;
+  }, [agentMetaGroups]);
+
+  // Active sessions matching under the current search scope.
+  const matchedActiveAgentKeys = useMemo(() => {
+    if (!isSearching) return null;
+    const set = new Set<string>();
+    for (const ref of titleMatchingAgentRefs) set.add(ref.key);
+    if (settings.searchScope === "content" && contentMatchedAgentIds.size > 0) {
+      for (const ws of workspaceAgentIndex.values()) {
+        for (const entry of ws.entries) {
+          if (contentMatchedAgentIds.has(entry.ref.id)) set.add(entry.ref.key);
+        }
+      }
+    }
+    return set;
+  }, [
+    isSearching,
+    titleMatchingAgentRefs,
+    settings.searchScope,
+    contentMatchedAgentIds,
+    workspaceAgentIndex,
+  ]);
+
+  // Compute unified top-level Tabs (sessions + terminals) rule order & synced order for any workspace.
+  const computeWorkspaceTabModel = useCallback(
+    (wsKey: string) => {
+      const wsAgents = workspaceAgentIndex.get(wsKey);
+      const termEntries = allTerminalsByWs.get(wsKey) ?? EMPTY_TERM_ENTRIES;
+      const wsPins = settings.manualTabPins[wsKey] ?? EMPTY_WS_PINS;
+
+      type TopItem =
+        | (SortableTabMeta & { readonly kind: "session"; readonly agent: AgentMetaEntry })
+        | (SortableTabMeta & { readonly kind: "terminal"; readonly term: TerminalEntry });
+
+      const topItems: TopItem[] = [];
+      if (wsAgents) {
+        for (const agent of wsAgents.entries) {
+          const hasLocalParent =
+            agent.parentAgentKey !== null && wsAgents.allAgentKeys.has(agent.parentAgentKey);
+          if (!hasLocalParent) {
+            topItems.push({
+              kind: "session",
+              itemKey: agent.itemKey,
+              createdAt: agent.createdAt,
+              lastActivityAt: agent.lastActivityAt,
+              sortTitle: agent.sortTitle,
+              agent,
+            });
+          }
+        }
+      }
+      for (const term of termEntries) {
+        topItems.push({
+          kind: "terminal",
+          itemKey: tabItemKeyForTerminal(term.ref.id),
+          createdAt: term.createdAt,
+          lastActivityAt: term.createdAt,
+          sortTitle: term.sortTitle,
+          term,
+        });
+      }
+
+      const ruleSorted = sortTabItemsByRule(topItems, settings.sessionSort);
+      const ruleSortedKeys = ruleSorted.map((item) => item.itemKey);
+      const syncedKeys = computeSyncedOrder(ruleSortedKeys, wsPins);
+
+      const itemByKey = new Map<string, TopItem>();
+      for (const item of topItems) itemByKey.set(item.itemKey, item);
+
+      // Compute visible agent keys under active search (keeping ancestor chains for matched sub-agents).
+      let visibleAgentKeys: Set<string> | null = null;
+      if (matchedActiveAgentKeys !== null && wsAgents) {
+        visibleAgentKeys = new Set<string>();
+        for (const key of matchedActiveAgentKeys) {
+          if (!wsAgents.allAgentKeys.has(key)) continue;
+          let cursor: string | null = key;
+          const guard = new Set<string>();
+          while (cursor && wsAgents.allAgentKeys.has(cursor) && !guard.has(cursor)) {
+            guard.add(cursor);
+            visibleAgentKeys.add(cursor);
+            cursor = wsAgents.parentByAgentKey.get(cursor) ?? null;
+          }
+        }
+      }
+
+      const rows: UnifiedRow[] = [];
+      const visitedAgents = new Set<string>();
+
+      const pushAgentWithChildren = (agent: AgentMetaEntry, depth: number) => {
+        if (visitedAgents.has(agent.ref.key)) return;
+        if (visibleAgentKeys !== null && !visibleAgentKeys.has(agent.ref.key)) return;
+        visitedAgents.add(agent.ref.key);
+        rows.push({
+          kind: "session",
+          itemKey: agent.itemKey,
+          ref: agent.ref,
+          depth,
+          canManualPin: depth === 2,
+        });
+        const children = wsAgents?.childrenByParentKey.get(agent.ref.key);
+        if (children && children.length > 0) {
+          const sortedChildren = sortTabItemsByRule(children, settings.sessionSort);
+          for (const child of sortedChildren) {
+            pushAgentWithChildren(child, depth + 1);
+          }
+        }
+      };
+
+      for (const key of syncedKeys) {
+        const item = itemByKey.get(key);
+        if (!item) continue;
+        if (item.kind === "session") {
+          pushAgentWithChildren(item.agent, 2);
+        } else {
+          if (!isSearching) {
+            rows.push({ kind: "terminal", itemKey: item.itemKey, ref: item.term.ref, depth: 2 });
+          } else if (settings.searchScope === "content") {
+            const termId = item.term.ref.id;
+            if (terminalTitleMatchIds.has(termId) || contentMatchedTerminalIds.has(termId)) {
+              rows.push({ kind: "terminal", itemKey: item.itemKey, ref: item.term.ref, depth: 2 });
+            }
+          }
+          // When searching with searchScope === "title", terminals are excluded.
+        }
+      }
+
+      const fullTotal = (wsAgents ? wsAgents.allAgentKeys.size : 0) + termEntries.length;
+
+      return {
+        ruleSortedKeys,
+        syncedKeys,
+        rows,
+        pins: wsPins,
+        totalCount: isSearching ? rows.length : fullTotal,
+      };
+    },
+    [
+      workspaceAgentIndex,
+      allTerminalsByWs,
+      settings.manualTabPins,
+      settings.sessionSort,
+      matchedActiveAgentKeys,
+      isSearching,
+      settings.searchScope,
+      terminalTitleMatchIds,
+      contentMatchedTerminalIds,
+    ],
+  );
+
+  // Sync top tab bar <-> sidebar for the active workspace!
+  const activeWorkspaceTabModel = useMemo(
+    () => (activeWorkspaceKey ? computeWorkspaceTabModel(activeWorkspaceKey) : null),
+    [activeWorkspaceKey, computeWorkspaceTabModel],
+  );
+
+  const handleUpdateWorkspacePins = useCallback(
+    (wsKey: string, nextPins: Record<string, ManualTabPin>) => {
+      update((cur) => {
+        const nextMap = { ...cur.manualTabPins };
+        if (Object.keys(nextPins).length === 0) {
+          delete nextMap[wsKey];
+        } else {
+          nextMap[wsKey] = nextPins;
+        }
+        return { ...cur, manualTabPins: nextMap };
+      });
+    },
+    [update],
+  );
+
+  const unpinManualTab = useCallback(
+    (wsKey: string, itemKey: string) => {
+      update((cur) => {
+        const currentWsPins = cur.manualTabPins[wsKey];
+        if (!currentWsPins || !(itemKey in currentWsPins)) return cur;
+        const nextWsPins = { ...currentWsPins };
+        delete nextWsPins[itemKey];
+        const nextMap = { ...cur.manualTabPins };
+        if (Object.keys(nextWsPins).length === 0) {
+          delete nextMap[wsKey];
+        } else {
+          nextMap[wsKey] = nextWsPins;
+        }
+        return { ...cur, manualTabPins: nextMap };
+      });
+    },
+    [update],
+  );
+
+  useWorkspaceTabSync({
+    activeWorkspace: active.workspace,
+    workspaceLayout,
+    compact: layout.compact,
+    ruleSortedKeys: activeWorkspaceTabModel?.ruleSortedKeys ?? [],
+    syncedItemOrder: activeWorkspaceTabModel?.syncedKeys ?? [],
+    pins: activeWorkspaceTabModel?.pins ?? EMPTY_WS_PINS,
+    onUpdatePins: handleUpdateWorkspacePins,
+  });
+
+  // Refine workspace lists per project with true agent recency when workspaceSort === "recent".
+  const workspacesByProjectMap = useMemo(() => {
+    const map = new Map<string, readonly WorkspaceRef[]>();
+    const pinnedSet = new Set(pinnedWorkspaces.map((ref) => ref.key));
+    for (const group of workspaceGroups) {
+      if (settings.workspaceSort !== "recent") {
+        map.set(group.key, group.items);
+        continue;
+      }
+      const sorted = [...group.items].sort((a, b) => {
+        const aPin = pinnedSet.has(a.key);
+        const bPin = pinnedSet.has(b.key);
+        if (aPin !== bPin) return aPin ? -1 : 1;
+        const aRank = workspaceRecencyRank.get(a.key) ?? Number.MAX_SAFE_INTEGER;
+        const bRank = workspaceRecencyRank.get(b.key) ?? Number.MAX_SAFE_INTEGER;
+        if (aRank !== bRank) return aRank - bRank;
+        return 0;
+      });
+      map.set(group.key, sorted);
+    }
+    return map;
+  }, [workspaceGroups, settings.workspaceSort, workspaceRecencyRank, pinnedWorkspaces]);
+
+  // Order active projects using `projectSort` ("recent" | "name" | "created").
+  const orderedProjects = useMemo(() => {
+    const hiddenSet = new Set(settings.hiddenProjects);
+    const visible: { key: string; ref: ProjectRef | null; workspaces: readonly WorkspaceRef[] }[] =
+      [];
+
+    const projectRefByKey = new Map<string, ProjectRef>();
+    for (const ref of allProjectRefs) projectRefByKey.set(ref.key, ref);
+
+    const seen = new Set<string>();
+    for (const ref of allProjectRefs) {
+      if (hiddenSet.has(ref.key)) continue;
+      const wsList = workspacesByProjectMap.get(ref.key) ?? [];
+      if (wsList.length === 0 && !settings.showEmptyProjects) continue;
+      seen.add(ref.key);
+      visible.push({ key: ref.key, ref, workspaces: wsList });
+    }
+
+    const ungroupedWs = workspacesByProjectMap.get(UNGROUPED_PROJECT_KEY);
+    if (ungroupedWs && ungroupedWs.length > 0 && !hiddenSet.has(UNGROUPED_PROJECT_KEY)) {
+      visible.push({ key: UNGROUPED_PROJECT_KEY, ref: null, workspaces: ungroupedWs });
+    }
+    for (const [projKey, wsList] of workspacesByProjectMap) {
+      if (projKey === UNGROUPED_PROJECT_KEY || seen.has(projKey) || hiddenSet.has(projKey)) {
+        continue;
+      }
+      visible.push({
+        key: projKey,
+        ref: projectRefByKey.get(projKey) ?? null,
+        workspaces: wsList,
+      });
+    }
+
+    if (settings.projectSort === "recent") {
+      const groupOrder = new Map<string, number>();
+      workspaceGroups.forEach((grp, idx) => groupOrder.set(grp.key, idx));
+
+      visible.sort((a, b) => {
+        if (a.key === UNGROUPED_PROJECT_KEY) return 1;
+        if (b.key === UNGROUPED_PROJECT_KEY) return -1;
+        const bestRank = (wsList: readonly WorkspaceRef[]) => {
+          let best = Number.MAX_SAFE_INTEGER;
+          for (const ws of wsList) {
+            const r = workspaceRecencyRank.get(ws.key);
+            if (r !== undefined && r < best) best = r;
+          }
+          return best;
+        };
+        const aAgentRank = bestRank(a.workspaces);
+        const bAgentRank = bestRank(b.workspaces);
+        if (aAgentRank !== bAgentRank) return aAgentRank - bAgentRank;
+        const aGrp = groupOrder.get(a.key) ?? Number.MAX_SAFE_INTEGER;
+        const bGrp = groupOrder.get(b.key) ?? Number.MAX_SAFE_INTEGER;
+        return aGrp - bGrp;
+      });
+    } else if (settings.projectSort === "created") {
+      const createdOrder = new Map<string, number>();
+      projectCreatedGroups.forEach((grp, idx) => createdOrder.set(grp.key, idx));
+      visible.sort((a, b) => {
+        if (a.key === UNGROUPED_PROJECT_KEY) return 1;
+        if (b.key === UNGROUPED_PROJECT_KEY) return -1;
+        const aRank = createdOrder.get(a.key) ?? Number.MAX_SAFE_INTEGER;
+        const bRank = createdOrder.get(b.key) ?? Number.MAX_SAFE_INTEGER;
+        return aRank - bRank;
+      });
+    }
+
+    return visible;
+  }, [
+    allProjectRefs,
+    workspacesByProjectMap,
+    workspaceGroups,
+    projectCreatedGroups,
+    workspaceRecencyRank,
+    settings.hiddenProjects,
+    settings.showEmptyProjects,
+    settings.projectSort,
+  ]);
+
+  // Build Archived tree using the EXACT same 3-level hierarchy & ordering rules!
+  const archivedHostId = archivedQuery.data?.hostId ?? onlineHostIds[0] ?? "";
+  const archivedProjects = useMemo<ArchivedProjectGroup[]>(() => {
+    const rawWorkspaces = archivedQuery.data?.workspaces ?? [];
+    if (rawWorkspaces.length === 0) return [];
+    if (isSearching && !settings.searchIncludeArchived) return [];
+
+    const byProject = new Map<
+      string,
+      {
+        projectId: string;
+        projectName: string;
+        projectRootPath: string;
+        workspaces: (ArchivedWorkspaceItem & {
+          visibleSessions: readonly ArchivedSessionTreeEntry[];
+        })[];
+      }
+    >();
+
+    for (const ws of rawWorkspaces) {
+      let filterIds: Set<string> | null = null;
+      if (isSearching) {
+        filterIds = new Set<string>();
+        for (const session of ws.sessions) {
+          const titleHit = matchesAllWords(session.title ?? "", queryWords);
+          const contentHit =
+            settings.searchScope === "content" && contentMatchedAgentIds.has(session.id);
+          if (titleHit || contentHit) {
+            filterIds.add(session.id);
+          }
+        }
+      }
+
+      const visibleSessions = buildArchivedSessionTree(
+        ws.sessions,
+        settings.sessionSort,
+        filterIds,
+      );
+
+      if (isSearching && visibleSessions.length === 0) continue;
+
+      let proj = byProject.get(ws.projectId);
+      if (!proj) {
+        proj = {
+          projectId: ws.projectId,
+          projectName: ws.projectName,
+          projectRootPath: ws.projectRootPath,
+          workspaces: [],
+        };
+        byProject.set(ws.projectId, proj);
+      }
+      proj.workspaces.push({ ...ws, visibleSessions });
+    }
+
+    const groups: ArchivedProjectGroup[] = [];
+    for (const proj of byProject.values()) {
+      const sortedWorkspaces = [...proj.workspaces].sort((a, b) => {
+        if (settings.workspaceSort === "name") {
+          return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
+        }
+        if (settings.workspaceSort === "created") {
+          return (a.createdAt ?? a.lastActivityAt).localeCompare(b.createdAt ?? b.lastActivityAt);
+        }
+        return b.lastActivityAt.localeCompare(a.lastActivityAt);
+      });
+
+      const lastActivityAt = sortedWorkspaces.reduce(
+        (acc, w) => (w.lastActivityAt > acc ? w.lastActivityAt : acc),
+        "",
+      );
+      const createdAt = sortedWorkspaces.reduce((acc, w) => {
+        const val = w.createdAt ?? w.lastActivityAt;
+        return acc === "" || (val && val < acc) ? val : acc;
+      }, "");
+
+      groups.push({
+        projectId: proj.projectId,
+        projectName: proj.projectName,
+        projectRootPath: proj.projectRootPath,
+        projectRef: projectRefById.get(proj.projectId) ?? null,
+        createdAt,
+        lastActivityAt,
+        workspaces: sortedWorkspaces,
+      });
+    }
+
+    groups.sort((a, b) => {
+      if (settings.projectSort === "name") {
+        return a.projectName.toLowerCase().localeCompare(b.projectName.toLowerCase());
+      }
+      if (settings.projectSort === "created") {
+        return a.createdAt.localeCompare(b.createdAt);
+      }
+      return b.lastActivityAt.localeCompare(a.lastActivityAt);
+    });
+
+    return groups;
+  }, [
+    archivedQuery.data,
+    isSearching,
+    settings.searchIncludeArchived,
+    settings.searchScope,
+    settings.projectSort,
+    settings.workspaceSort,
+    settings.sessionSort,
+    queryWords,
+    contentMatchedAgentIds,
+    projectRefById,
+  ]);
+
+  const totalArchivedSessionCount = useMemo(() => {
+    let count = 0;
+    for (const proj of archivedProjects) {
+      for (const ws of proj.workspaces) count += ws.visibleSessions.length;
+    }
+    return count;
+  }, [archivedProjects]);
+
+  // Collapse state sets.
+  const collapsedProjectsSet = useMemo(
+    () => new Set(settings.collapsedProjects),
+    [settings.collapsedProjects],
+  );
+  const collapsedWorkspacesSet = useMemo(
+    () => new Set(settings.collapsedWorkspaces),
+    [settings.collapsedWorkspaces],
+  );
+  const collapsedArchivedProjectsSet = useMemo(
+    () => new Set(settings.collapsedArchivedProjects),
+    [settings.collapsedArchivedProjects],
+  );
+  const collapsedArchivedWorkspacesSet = useMemo(
+    () => new Set(settings.collapsedArchivedWorkspaces),
+    [settings.collapsedArchivedWorkspaces],
+  );
+
+  const toggleProject = useCallback(
+    (projectKey: string) => {
+      update((cur) => ({
+        ...cur,
+        collapsedProjects: toggleKeyInList(cur.collapsedProjects, projectKey),
+      }));
+    },
+    [update],
+  );
+
+  const toggleWorkspace = useCallback(
+    (wsKey: string) => {
+      update((cur) => ({
+        ...cur,
+        collapsedWorkspaces: toggleKeyInList(cur.collapsedWorkspaces, wsKey),
+      }));
+    },
+    [update],
+  );
+
+  const toggleArchivedProject = useCallback(
+    (projectId: string) => {
+      update((cur) => ({
+        ...cur,
+        collapsedArchivedProjects: toggleKeyInList(cur.collapsedArchivedProjects, projectId),
+      }));
+    },
+    [update],
+  );
+
+  const toggleArchivedWorkspace = useCallback(
+    (wsId: string) => {
+      update((cur) => ({
+        ...cur,
+        collapsedArchivedWorkspaces: toggleKeyInList(cur.collapsedArchivedWorkspaces, wsId),
+      }));
+    },
+    [update],
+  );
+
+  const anyExpanded = useMemo(() => {
+    if (settings.showPinnedSection && pinnedWorkspaces.length > 0 && !collapsedProjectsSet.has(PINNED_SECTION_KEY)) {
+      return true;
+    }
+    for (const proj of orderedProjects) {
+      if (!collapsedProjectsSet.has(proj.key)) return true;
+      for (const ws of proj.workspaces) {
+        if (!collapsedWorkspacesSet.has(ws.key)) return true;
+      }
+    }
+    if (archivedProjects.length > 0) {
+      if (!settings.archivedSectionCollapsed) return true;
+      for (const proj of archivedProjects) {
+        if (!collapsedArchivedProjectsSet.has(proj.projectId)) return true;
+        for (const ws of proj.workspaces) {
+          if (!collapsedArchivedWorkspacesSet.has(ws.workspaceId)) return true;
+        }
+      }
+    }
+    return false;
+  }, [
+    settings.showPinnedSection,
+    settings.archivedSectionCollapsed,
+    pinnedWorkspaces.length,
+    orderedProjects,
+    archivedProjects,
+    collapsedProjectsSet,
+    collapsedWorkspacesSet,
+    collapsedArchivedProjectsSet,
+    collapsedArchivedWorkspacesSet,
+  ]);
+
+  const toggleExpandCollapseAll = useCallback(() => {
+    if (anyExpanded) {
+      const allProjKeys = [
+        ...(settings.showPinnedSection && pinnedWorkspaces.length > 0 ? [PINNED_SECTION_KEY] : []),
+        ...orderedProjects.map((proj) => proj.key),
+      ];
+      const allWsKeys: string[] = [];
+      for (const proj of orderedProjects) {
+        for (const ws of proj.workspaces) allWsKeys.push(ws.key);
+      }
+      const allArchProjIds = archivedProjects.map((proj) => proj.projectId);
+      const allArchWsIds: string[] = [];
+      for (const proj of archivedProjects) {
+        for (const ws of proj.workspaces) allArchWsIds.push(ws.workspaceId);
+      }
+      update((cur) => ({
+        ...cur,
+        collapsedProjects: allProjKeys,
+        collapsedWorkspaces: allWsKeys,
+        archivedSectionCollapsed: true,
+        collapsedArchivedProjects: allArchProjIds,
+        collapsedArchivedWorkspaces: allArchWsIds,
+      }));
+    } else {
+      update((cur) => ({
+        ...cur,
+        collapsedProjects: [],
+        collapsedWorkspaces: [],
+        archivedSectionCollapsed: false,
+        collapsedArchivedProjects: [],
+        collapsedArchivedWorkspaces: [],
+      }));
+    }
+  }, [
+    anyExpanded,
+    settings.showPinnedSection,
+    pinnedWorkspaces.length,
+    orderedProjects,
+    archivedProjects,
+    update,
+  ]);
+
+  // Actions
+  const copyWithToast = useCallback(
+    (text: string, label: string) => {
+      copyText(text)
+        .then(() => toast.show(`Copied ${label}`))
+        .catch(() => toast.error("Failed to copy"));
+    },
+    [toast],
+  );
+
+  const createAndFocusTerminal = useCallback(
+    async (wsRef: WorkspaceRef) => {
+      try {
+        const handle = await paseo.workspaces.ref(wsRef).terminals.create();
+        update((cur) =>
+          cur.collapsedWorkspaces.includes(wsRef.key)
+            ? {
+                ...cur,
+                collapsedWorkspaces: cur.collapsedWorkspaces.filter((k) => k !== wsRef.key),
+              }
+            : cur,
+        );
+        const switching = activeWorkspaceKey !== wsRef.key;
+        if (switching) navigation.openWorkspace(wsRef);
+        if (workspaceLayout) {
+          try {
+            workspaceLayout(wsRef.id).open({
+              panelId: "paseo/terminal",
+              params: { terminalId: handle.id },
+            });
+            if (!switching) dismiss();
+            return;
+          } catch {
+            // Fall through when layout store isn't hydrated yet.
+          }
+        }
+        if (!switching) navigation.openWorkspace(wsRef);
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "Could not open terminal");
+      }
+    },
+    [paseo, update, activeWorkspaceKey, navigation, workspaceLayout, dismiss, toast],
+  );
+
+  const killTerminal = useCallback(
+    async (wsKey: string, termRef: TerminalRef) => {
+      try {
+        await paseo.terminals.ref(termRef).kill();
+        unpinManualTab(wsKey, tabItemKeyForTerminal(termRef.id));
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "Could not close terminal");
+      }
+    },
+    [paseo, toast, unpinManualTab],
+  );
+
+  const archiveAgent = useCallback(
+    async (wsKey: string, agentRef: AgentRef) => {
+      try {
+        await paseo.agents.ref(agentRef).archive();
+        unpinManualTab(wsKey, tabItemKeyForAgent(agentRef.id));
+        invalidateArchived();
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "Could not archive session");
+      }
+    },
+    [paseo, toast, unpinManualTab, invalidateArchived],
+  );
+
+  const promptRenameSession = useCallback(
+    (hostId: string, agentId: string, currentTitle: string) => {
+      setRenameDialog({
+        modalTitle: "Rename session",
+        currentName: currentTitle,
+        placeholder: "Session name",
+        allowEmpty: false,
+        onSave: async (nextTitle) => {
+          if (!nextTitle) return;
+          try {
+            await renameAgent({ hostId, agentId, name: nextTitle });
+            invalidateArchived();
+          } catch (err) {
+            toast.error(err instanceof Error ? err.message : "Could not rename session");
+            throw err;
+          }
+        },
+      });
+    },
+    [renameAgent, invalidateArchived, toast],
+  );
+
+  const promptRenameTerminal = useCallback(
+    (hostId: string, terminalId: string, currentTitle: string) => {
+      setRenameDialog({
+        modalTitle: "Rename terminal",
+        currentName: currentTitle,
+        placeholder: "Terminal title",
+        allowEmpty: false,
+        onSave: async (nextTitle) => {
+          if (!nextTitle) return;
+          try {
+            await renameTerminal({ hostId, terminalId, title: nextTitle });
+          } catch (err) {
+            toast.error(err instanceof Error ? err.message : "Could not rename terminal");
+            throw err;
+          }
+        },
+      });
+    },
+    [renameTerminal, toast],
+  );
+
+  const promptArchiveSession = useCallback(
+    (wsKey: string, agentRef: AgentRef, info: { title: string; running: boolean }) => {
+      if (info.running) {
+        setConfirmDialog({
+          title: "Archive running session",
+          body: `"${info.title}" is currently running. Archive it anyway?`,
+          confirmLabel: "Archive",
+          danger: true,
+          onConfirm: () => archiveAgent(wsKey, agentRef),
+        });
+      } else {
+        void archiveAgent(wsKey, agentRef);
+      }
+    },
+    [archiveAgent],
+  );
+
+  const openArchivedSession = useCallback(
+    (ws: ArchivedWorkspaceItem, session: ArchivedSessionItem) => {
+      const hostId = archivedHostId;
+      if (!hostId) return;
+      const syntheticRef: AgentRef = {
+        kind: "agent",
+        hostId,
+        id: session.id,
+        key: `${hostId}:${session.id}`,
+      };
+      if (!ws.isWorkspaceArchived && workspaceLayout) {
+        try {
+          const wsRef: WorkspaceRef = {
+            kind: "workspace",
+            hostId,
+            id: ws.workspaceId,
+            key: `${hostId}:${ws.workspaceId}`,
+          };
+          if (activeWorkspaceKey !== wsRef.key) {
+            navigation.openWorkspace(wsRef);
+          }
+          workspaceLayout(ws.workspaceId).open({
+            panelId: "paseo/agent",
+            params: { agentId: session.id },
+          });
+          dismiss();
+          return;
+        } catch {
+          // Fall back to navigation.openAgent below.
+        }
+      }
+      navigation.openAgent(syntheticRef);
+    },
+    [archivedHostId, workspaceLayout, activeWorkspaceKey, navigation, dismiss],
+  );
+
+  const handleRestoreWorkspace = useCallback(
+    async (wsId: string, name: string) => {
+      if (!archivedHostId) return;
+      try {
+        await restoreWorkspace({ hostId: archivedHostId, workspaceId: wsId });
+        invalidateArchived();
+        toast.show(`Restored ${name}`);
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "Could not restore workspace");
+      }
+    },
+    [archivedHostId, restoreWorkspace, invalidateArchived, toast],
+  );
+
+  const openProjectContextMenu = useCallback(
+    (
+      x: number,
+      y: number,
+      projectKey: string,
+      projectRef: ProjectRef | null,
+      title: string,
+      rootPath: string | null,
+      wsRefs: readonly WorkspaceRef[],
+    ) => {
+      const items: ContextMenuItem[] = [];
+      if (projectRef) {
+        items.push({
+          id: "new-workspace",
+          label: "New workspace",
+          icon: "Plus",
+          onPress: () => navigation.openProject(projectRef),
+        });
+      }
+      if (wsRefs.length > 0) {
+        const wsKeys = wsRefs.map((r) => r.key);
+        const allWsCollapsed = wsKeys.every((k) => collapsedWorkspacesSet.has(k));
+        items.push({
+          id: "toggle-all-ws",
+          label: allWsCollapsed ? "Expand all workspaces" : "Collapse all workspaces",
+          icon: allWsCollapsed ? "ChevronsUpDown" : "ChevronsDownUp",
+          onPress: () => {
+            update((cur) => {
+              const set = new Set(cur.collapsedWorkspaces);
+              if (allWsCollapsed) {
+                for (const k of wsKeys) set.delete(k);
+              } else {
+                for (const k of wsKeys) set.add(k);
+              }
+              return { ...cur, collapsedWorkspaces: [...set] };
+            });
+          },
+        });
+      }
+      if (rootPath) {
+        items.push({
+          id: "copy-path",
+          label: "Copy project path",
+          icon: "Copy",
+          separatorBefore: items.length > 0,
+          onPress: () => copyWithToast(rootPath, "path"),
+        });
+      }
+      items.push({
+        id: "hide-project",
+        label: "Hide project",
+        icon: "EyeOff",
+        separatorBefore: true,
+        onPress: () => {
+          update((cur) =>
+            cur.hiddenProjects.includes(projectKey)
+              ? cur
+              : { ...cur, hiddenProjects: [...cur.hiddenProjects, projectKey] },
+          );
+          toast.show(`Hid ${title} (restore in Sidebarly settings)`);
+        },
+      });
+      setMenu({ title, subtitle: rootPath ?? undefined, x, y, items });
+    },
+    [navigation, collapsedWorkspacesSet, update, copyWithToast, toast],
+  );
+
+  const openWorkspaceContextMenu = useCallback(
+    (
+      x: number,
+      y: number,
+      wsRef: WorkspaceRef,
+      info: { title: string; name: string; directory: string; pinned: boolean },
+    ) => {
+      const items: ContextMenuItem[] = [
+        {
+          id: "open-workspace",
+          label: "Open workspace",
+          icon: "ArrowUpRight",
+          onPress: () => navigation.openWorkspace(wsRef),
+        },
+        {
+          id: "new-terminal",
+          label: "New terminal",
+          icon: "SquareTerminal",
+          onPress: () => void createAndFocusTerminal(wsRef),
+        },
+        {
+          id: "pin-workspace",
+          label: info.pinned ? "Unpin workspace" : "Pin workspace",
+          icon: info.pinned ? "PinOff" : "Pin",
+          separatorBefore: true,
+          onPress: () => {
+            void paseo.workspaces
+              .ref(wsRef)
+              .setPinned(!info.pinned)
+              .catch(() => toast.error("Could not update pin"));
+          },
+        },
+        {
+          id: "rename-workspace",
+          label: "Rename workspace…",
+          icon: "Pencil",
+          onPress: () =>
+            setRenameDialog({
+              modalTitle: "Rename workspace",
+              currentName: info.title,
+              placeholder: info.name,
+              hint: `Leave blank to restore the default name (${info.name}).`,
+              allowEmpty: true,
+              onSave: async (nextTitle) => {
+                try {
+                  await paseo.workspaces.ref(wsRef).setTitle(nextTitle);
+                } catch (err) {
+                  toast.error(err instanceof Error ? err.message : "Could not rename workspace");
+                  throw err;
+                }
+              },
+            }),
+        },
+        {
+          id: "copy-dir",
+          label: "Copy path",
+          icon: "Copy",
+          onPress: () => copyWithToast(info.directory, "path"),
+        },
+        {
+          id: "archive-workspace",
+          label: "Archive workspace…",
+          icon: "Archive",
+          danger: true,
+          separatorBefore: true,
+          onPress: () =>
+            setConfirmDialog({
+              title: "Archive workspace",
+              body: `Archive "${info.title}" and its open sessions?`,
+              confirmLabel: "Archive",
+              danger: true,
+              onConfirm: async () => {
+                try {
+                  await paseo.workspaces.ref(wsRef).archive();
+                  invalidateArchived();
+                } catch (err) {
+                  toast.error(
+                    err instanceof Error ? err.message : "Could not archive workspace",
+                  );
+                }
+              },
+            }),
+        },
+      ];
+      setMenu({ title: info.title, subtitle: info.directory, x, y, items });
+    },
+    [navigation, createAndFocusTerminal, paseo, toast, copyWithToast, invalidateArchived],
+  );
+
+  const openSessionContextMenu = useCallback(
+    (
+      x: number,
+      y: number,
+      wsKey: string,
+      agentRef: AgentRef,
+      info: { title: string; id: string; running: boolean; pinned: boolean },
+    ) => {
+      const items: ContextMenuItem[] = [
+        {
+          id: "open-session",
+          label: "Open session",
+          icon: "MessageSquare",
+          onPress: () => navigation.openAgent(agentRef),
+        },
+      ];
+      if (info.pinned) {
+        items.push({
+          id: "unpin-session",
+          label: "Unpin (restore tab order)",
+          icon: "PinOff",
+          separatorBefore: true,
+          onPress: () => unpinManualTab(wsKey, tabItemKeyForAgent(agentRef.id)),
+        });
+      }
+      items.push(
+        {
+          id: "rename-session",
+          label: "Rename session…",
+          icon: "Pencil",
+          separatorBefore: !info.pinned,
+          onPress: () => promptRenameSession(agentRef.hostId, agentRef.id, info.title),
+        },
+        {
+          id: "copy-id",
+          label: "Copy agent ID",
+          icon: "Copy",
+          onPress: () => copyWithToast(info.id, "agent ID"),
+        },
+        {
+          id: "archive-session",
+          label: info.running ? "Archive session…" : "Archive session",
+          icon: "Archive",
+          danger: true,
+          separatorBefore: true,
+          onPress: () => promptArchiveSession(wsKey, agentRef, info),
+        },
+      );
+      setMenu({ title: info.title, x, y, items });
+    },
+    [navigation, unpinManualTab, promptRenameSession, copyWithToast, promptArchiveSession],
+  );
+
+  const openTerminalContextMenu = useCallback(
+    (
+      x: number,
+      y: number,
+      wsKey: string,
+      termRef: TerminalRef,
+      info: { title: string; id: string; isScript: boolean; pinned: boolean },
+    ) => {
+      const kind = info.isScript ? "script" : "terminal";
+      const items: ContextMenuItem[] = [
+        {
+          id: "open-terminal",
+          label: `Open ${kind}`,
+          icon: info.isScript ? "Play" : "SquareTerminal",
+          onPress: () => navigation.openTerminal(termRef),
+        },
+      ];
+      if (info.pinned) {
+        items.push({
+          id: "unpin-terminal",
+          label: "Unpin (restore tab order)",
+          icon: "PinOff",
+          separatorBefore: true,
+          onPress: () => unpinManualTab(wsKey, tabItemKeyForTerminal(termRef.id)),
+        });
+      }
+      items.push(
+        {
+          id: "rename-terminal",
+          label: `Rename ${kind}…`,
+          icon: "Pencil",
+          separatorBefore: !info.pinned,
+          onPress: () => promptRenameTerminal(termRef.hostId, termRef.id, info.title),
+        },
+        {
+          id: "copy-id",
+          label: "Copy terminal ID",
+          icon: "Copy",
+          onPress: () => copyWithToast(info.id, "terminal ID"),
+        },
+        {
+          id: "close-terminal",
+          label: `Close ${kind}`,
+          icon: "Archive",
+          danger: true,
+          separatorBefore: true,
+          onPress: () => void killTerminal(wsKey, termRef),
+        },
+      );
+      setMenu({ title: info.title, x, y, items });
+    },
+    [navigation, unpinManualTab, promptRenameTerminal, copyWithToast, killTerminal],
+  );
+
+  const openArchivedWorkspaceContextMenu = useCallback(
+    (x: number, y: number, ws: ArchivedWorkspaceItem) => {
+      const items: ContextMenuItem[] = [];
+      if (ws.isWorkspaceArchived) {
+        items.push({
+          id: "restore-workspace",
+          label: "Restore workspace",
+          icon: "RotateCcw",
+          onPress: () => void handleRestoreWorkspace(ws.workspaceId, ws.name),
+        });
+      }
+      if (ws.projectRootPath) {
+        items.push({
+          id: "copy-path",
+          label: "Copy project path",
+          icon: "Copy",
+          separatorBefore: items.length > 0,
+          onPress: () => copyWithToast(ws.projectRootPath, "path"),
+        });
+      }
+      if (items.length > 0) {
+        setMenu({ title: ws.name, subtitle: ws.projectName, x, y, items });
+      }
+    },
+    [handleRestoreWorkspace, copyWithToast],
+  );
+
+  const openArchivedSessionContextMenu = useCallback(
+    (x: number, y: number, ws: ArchivedWorkspaceItem, session: ArchivedSessionItem) => {
+      const title = session.title?.trim() || "Untitled session";
+      const items: ContextMenuItem[] = [
+        {
+          id: "open-archived",
+          label: "Open session",
+          icon: "MessageSquare",
+          onPress: () => openArchivedSession(ws, session),
+        },
+        {
+          id: "rename-archived",
+          label: "Rename session…",
+          icon: "Pencil",
+          separatorBefore: true,
+          onPress: () => {
+            if (archivedHostId) promptRenameSession(archivedHostId, session.id, title);
+          },
+        },
+        {
+          id: "copy-id",
+          label: "Copy agent ID",
+          icon: "Copy",
+          onPress: () => copyWithToast(session.id, "agent ID"),
+        },
+      ];
+      setMenu({ title, x, y, items });
+    },
+    [openArchivedSession, archivedHostId, promptRenameSession, copyWithToast],
+  );
+
+  // Reusable renderer for one Active Workspace + its unified synced Tabs (Sessions & Terminals).
+  const renderWorkspaceBlock = (
+    wsRef: WorkspaceRef,
+    options: { keyPrefix: string; showProjectTag?: boolean },
+  ) => {
+    const model = computeWorkspaceTabModel(wsRef.key);
+    const hasChildren = model.rows.length > 0;
+    const isCollapsed = !isSearching && collapsedWorkspacesSet.has(wsRef.key);
+    const isThisWorkspaceActive = activeWorkspaceKey === wsRef.key;
+    const hasActiveChild =
+      isThisWorkspaceActive &&
+      model.rows.some((row) =>
+        row.kind === "session"
+          ? row.ref.key === activeAgentKey
+          : activeTerminalId !== null && row.ref.id === activeTerminalId,
+      );
+    const isWorkspaceRowActive = isThisWorkspaceActive && (isCollapsed || !hasActiveChild);
+
+    return (
+      <View key={`${options.keyPrefix}:${wsRef.key}`} style={{ gap: g.rowGap }}>
+        <WorkspaceGroupRow
+          workspaceRef={wsRef}
+          depth={1}
+          collapsed={isCollapsed}
+          childCount={model.totalCount}
+          isActiveRow={isWorkspaceRowActive}
+          showProjectTag={options.showProjectTag}
+          showBranchBadges={settings.showBranchBadges}
+          showDiffStats={settings.showDiffStats}
+          g={g}
+          p={p}
+          onPress={() => {
+            if (!hasChildren) {
+              navigation.openWorkspace(wsRef);
+            } else {
+              toggleWorkspace(wsRef.key);
+            }
+          }}
+          onContextMenu={(x, y, info) => openWorkspaceContextMenu(x, y, wsRef, info)}
+        />
+        {!isCollapsed && hasChildren ? (
+          <View style={{ gap: g.rowGap }}>
+            {model.rows.map((row) => {
+              const isManualPinned = Boolean(model.pins[row.itemKey]);
+              if (row.kind === "session") {
+                return (
+                  <SessionRow
+                    key={`${options.keyPrefix}:s:${row.ref.key}`}
+                    agentRef={row.ref}
+                    depth={row.depth}
+                    isActive={activeAgentKey === row.ref.key}
+                    isManualPinned={row.canManualPin && isManualPinned}
+                    hoverActions={settings.hoverActions}
+                    dimClosedSessions={settings.dimClosedSessions}
+                    compact={layout.compact}
+                    g={g}
+                    p={p}
+                    onPress={() => navigation.openAgent(row.ref)}
+                    onUnpin={() => unpinManualTab(wsRef.key, row.itemKey)}
+                    onRename={(title) =>
+                      promptRenameSession(row.ref.hostId, row.ref.id, title)
+                    }
+                    onCopyId={(id) => copyWithToast(id, "agent ID")}
+                    onArchive={(info) => promptArchiveSession(wsRef.key, row.ref, info)}
+                    onContextMenu={(x, y, info) =>
+                      openSessionContextMenu(x, y, wsRef.key, row.ref, info)
+                    }
+                  />
+                );
+              }
+              return (
+                <TerminalRow
+                  key={`${options.keyPrefix}:t:${row.ref.key}`}
+                  terminalRef={row.ref}
+                  depth={row.depth}
+                  isActive={isThisWorkspaceActive && activeTerminalId === row.ref.id}
+                  isManualPinned={isManualPinned}
+                  hoverActions={settings.hoverActions}
+                  compact={layout.compact}
+                  g={g}
+                  p={p}
+                  onPress={() => navigation.openTerminal(row.ref)}
+                  onUnpin={() => unpinManualTab(wsRef.key, row.itemKey)}
+                  onRename={(title) =>
+                    promptRenameTerminal(row.ref.hostId, row.ref.id, title)
+                  }
+                  onCopyId={(id) => copyWithToast(id, "terminal ID")}
+                  onClose={() => void killTerminal(wsRef.key, row.ref)}
+                  onContextMenu={(x, y, info) =>
+                    openTerminalContextMenu(x, y, wsRef.key, row.ref, info)
+                  }
+                />
+              );
+            })}
+          </View>
+        ) : null}
+      </View>
+    );
+  };
+
+  // Filter active projects using the exact exclusion rules.
+  const visibleProjects = useMemo(() => {
+    if (!isSearching) {
+      return orderedProjects;
+    }
+    const filtered: { key: string; ref: ProjectRef | null; workspaces: WorkspaceRef[] }[] = [];
+    for (const proj of orderedProjects) {
+      const matchingWs: WorkspaceRef[] = [];
+      for (const ws of proj.workspaces) {
+        const model = computeWorkspaceTabModel(ws.key);
+        if (model.rows.length > 0) {
+          matchingWs.push(ws);
+        }
+      }
+      if (matchingWs.length > 0) {
+        filtered.push({ ...proj, workspaces: matchingWs });
+      }
+    }
+    return filtered;
+  }, [isSearching, orderedProjects, computeWorkspaceTabModel]);
+
+  const showPinned =
+    settings.showPinnedSection && pinnedWorkspaces.length > 0 && !isSearching;
+  const pinnedCollapsed = collapsedProjectsSet.has(PINNED_SECTION_KEY);
+  const showArchivedSection =
+    archivedProjects.length > 0 && (!isSearching || settings.searchIncludeArchived);
+  const archivedCollapsed = !isSearching && settings.archivedSectionCollapsed;
+  const hasNoResults = visibleProjects.length === 0 && !showArchivedSection;
+
+  return (
+    <View style={{ flex: 1, backgroundColor: p.surface0 }}>
+      <TerminalBridge
+        hostIds={onlineHostIds}
+        includeScripts={settings.showScripts}
+        query={settings.searchScope === "content" ? query : ""}
+        onHostUpdate={handleHostTerminalUpdate}
+        onHostUnsupported={handleHostUnsupported}
+      />
+
+      {settings.showSearchBar ? (
+        <View
+          style={{
+            paddingHorizontal: 8,
+            paddingTop: 4,
+            paddingBottom: 6,
+          }}
+        >
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              height: layout.compact ? 36 : 32,
+              paddingLeft: 10,
+              paddingRight: 4,
+              borderRadius: 999,
+              backgroundColor: p.surface1,
+              borderWidth: 1,
+              borderColor: searchFocused || isSearching ? p.accent : p.border,
+              gap: 6,
+            }}
+          >
+            <Icon
+              name={isContentSearching ? "Loader" : "Search"}
+              size={13}
+              color={isContentSearching ? p.accent : p.foregroundMuted}
+            />
+            <TextInput
+              ref={searchInputRef}
+              value={searchText}
+              onChangeText={setSearchText}
+              onFocus={() => setSearchFocused(true)}
+              onBlur={() => setSearchFocused(false)}
+              placeholder={
+                settings.searchScope === "content"
+                  ? "Search chats & terminals…"
+                  : "Search sessions…"
+              }
+              placeholderTextColor={p.foregroundDim}
+              returnKeyType="search"
+              style={{
+                flex: 1,
+                minWidth: 0,
+                color: p.foreground,
+                fontSize: g.fontSize - 1,
+                paddingVertical: 0,
+              }}
+            />
+            {isSearching ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Clear search"
+                hitSlop={6}
+                onPress={() => setSearchText("")}
+                style={{ padding: 3 }}
+              >
+                <Icon name="X" size={12} color={p.foregroundMuted} />
+              </Pressable>
+            ) : !searchFocused ? (
+              <View pointerEvents="none" style={{ opacity: 0.7 }}>
+                <Shortcut action={FOCUS_SEARCH_ACTION_ID} />
+              </View>
+            ) : null}
+            <View style={{ width: 1, height: 14, backgroundColor: p.border }} />
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={anyExpanded ? "Collapse all" : "Expand all"}
+              onPress={toggleExpandCollapseAll}
+              style={({ pressed }) => ({
+                width: layout.compact ? 30 : 24,
+                height: layout.compact ? 30 : 24,
+                borderRadius: 999,
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: pressed ? p.pressed : "transparent",
+              })}
+            >
+              <Icon
+                name={anyExpanded ? "ChevronsDownUp" : "ChevronsUpDown"}
+                size={13}
+                color={p.foregroundMuted}
+              />
+            </Pressable>
+            <View ref={sortButtonRef} collapsable={false}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Sidebar search and sort options"
+                onPress={openQuickPopover}
+                style={({ pressed }) => ({
+                  width: layout.compact ? 30 : 24,
+                  height: layout.compact ? 30 : 24,
+                  borderRadius: 999,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  backgroundColor: popoverOpen
+                    ? p.activeFill
+                    : pressed
+                      ? p.pressed
+                      : "transparent",
+                })}
+              >
+                <Icon
+                  name="ArrowUpDown"
+                  size={13}
+                  color={popoverOpen ? p.foreground : p.foregroundMuted}
+                />
+              </Pressable>
+            </View>
+          </View>
+        </View>
+      ) : null}
+
+      <ScrollView
+        style={{ flex: 1 }}
+        contentContainerStyle={{
+          paddingTop: settings.showSearchBar ? 2 : 6,
+          paddingBottom: 18,
+          gap: g.sectionGap,
+        }}
+        keyboardShouldPersistTaps="handled"
+      >
+        {showPinned ? (
+          <View style={{ gap: g.rowGap }}>
+            <SectionHeaderRow
+              title="Pinned"
+              icon="Pin"
+              collapsed={pinnedCollapsed}
+              collapsedUrgency="none"
+              count={pinnedWorkspaces.length}
+              g={g}
+              p={p}
+              onToggle={() => toggleProject(PINNED_SECTION_KEY)}
+            />
+            {!pinnedCollapsed ? (
+              <View style={{ gap: g.rowGap, paddingTop: Math.max(0, g.projectGap - g.rowGap) }}>
+                {pinnedWorkspaces.map((wsRef) =>
+                  renderWorkspaceBlock(wsRef, {
+                    keyPrefix: "pin",
+                    showProjectTag: true,
+                  }),
+                )}
+              </View>
+            ) : null}
+          </View>
+        ) : null}
+
+        {visibleProjects.map((proj) => {
+          const isCollapsed = !isSearching && collapsedProjectsSet.has(proj.key);
+          const hostLabel =
+            multiHost && proj.ref ? (hostLabelById.get(proj.ref.hostId) ?? null) : null;
+          const urgency = projectUrgencyMap.get(proj.key) ?? "none";
+
+          return (
+            <View key={proj.key} style={{ gap: g.rowGap }}>
+              {proj.ref ? (
+                <ProjectHeaderRow
+                  projectRef={proj.ref}
+                  hostLabel={hostLabel}
+                  collapsed={isCollapsed}
+                  collapsedUrgency={urgency}
+                  workspaceCount={proj.workspaces.length}
+                  g={g}
+                  p={p}
+                  onToggle={() => toggleProject(proj.key)}
+                  onNewWorkspace={() => navigation.openProject(proj.ref!)}
+                  onContextMenu={(x, y, title, rootPath) =>
+                    openProjectContextMenu(
+                      x,
+                      y,
+                      proj.key,
+                      proj.ref,
+                      title,
+                      rootPath,
+                      proj.workspaces,
+                    )
+                  }
+                />
+              ) : (
+                <SectionHeaderRow
+                  title="Other"
+                  icon="Folder"
+                  collapsed={isCollapsed}
+                  collapsedUrgency={urgency}
+                  count={proj.workspaces.length}
+                  g={g}
+                  p={p}
+                  onToggle={() => toggleProject(proj.key)}
+                  onContextMenu={(x, y) =>
+                    openProjectContextMenu(x, y, proj.key, null, "Other", null, proj.workspaces)
+                  }
+                />
+              )}
+
+              {!isCollapsed && proj.workspaces.length > 0 ? (
+                <View style={{ gap: g.rowGap, paddingTop: Math.max(0, g.projectGap - g.rowGap) }}>
+                  {proj.workspaces.map((wsRef) =>
+                    renderWorkspaceBlock(wsRef, { keyPrefix: proj.key }),
+                  )}
+                </View>
+              ) : null}
+            </View>
+          );
+        })}
+
+        {showArchivedSection ? (
+          <View style={{ gap: g.sectionGap, paddingTop: 4 }}>
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 8,
+                paddingHorizontal: 10,
+              }}
+            >
+              <View style={{ flex: 1, height: 1, backgroundColor: p.border }} />
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={
+                  archivedCollapsed ? "Expand archived section" : "Collapse archived section"
+                }
+                onPress={() =>
+                  update((cur) => ({
+                    ...cur,
+                    archivedSectionCollapsed: !cur.archivedSectionCollapsed,
+                  }))
+                }
+                style={({ pressed }) => ({
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 5,
+                  paddingHorizontal: 6,
+                  paddingVertical: 2,
+                  borderRadius: 6,
+                  backgroundColor: pressed ? p.pressed : "transparent",
+                })}
+              >
+                <Icon
+                  name={archivedCollapsed ? "ChevronRight" : "ChevronDown"}
+                  size={11}
+                  color={p.foregroundMuted}
+                />
+                <Icon name="Archive" size={11} color={p.foregroundMuted} />
+                <Text
+                  style={{
+                    color: p.foregroundMuted,
+                    fontSize: g.subFontSize,
+                    fontWeight: "600",
+                  }}
+                >
+                  Archived
+                </Text>
+                {totalArchivedSessionCount > 0 ? (
+                  <Text style={{ color: p.foregroundDim, fontSize: g.subFontSize }}>
+                    {totalArchivedSessionCount}
+                  </Text>
+                ) : null}
+              </Pressable>
+              <View style={{ flex: 1, height: 1, backgroundColor: p.border }} />
+            </View>
+
+            {!archivedCollapsed ? (
+              <View style={{ gap: g.sectionGap }}>
+                {archivedProjects.map((proj) => {
+                  const projCollapsed =
+                    !isSearching && collapsedArchivedProjectsSet.has(proj.projectId);
+                  return (
+                    <View key={`arch-proj:${proj.projectId}`} style={{ gap: g.rowGap }}>
+                      {proj.projectRef ? (
+                        <ProjectHeaderRow
+                          projectRef={proj.projectRef}
+                          hostLabel={null}
+                          collapsed={projCollapsed}
+                          collapsedUrgency="none"
+                          workspaceCount={proj.workspaces.length}
+                          muted
+                          g={g}
+                          p={p}
+                          onToggle={() => toggleArchivedProject(proj.projectId)}
+                        />
+                      ) : (
+                        <SectionHeaderRow
+                          title={proj.projectName}
+                          icon="Folder"
+                          collapsed={projCollapsed}
+                          collapsedUrgency="none"
+                          count={proj.workspaces.length}
+                          muted
+                          g={g}
+                          p={p}
+                          onToggle={() => toggleArchivedProject(proj.projectId)}
+                        />
+                      )}
+
+                      {!projCollapsed ? (
+                        <View
+                          style={{
+                            gap: g.rowGap,
+                            paddingTop: Math.max(0, g.projectGap - g.rowGap),
+                          }}
+                        >
+                          {proj.workspaces.map((ws) => {
+                            const wsCollapsed =
+                              !isSearching &&
+                              collapsedArchivedWorkspacesSet.has(ws.workspaceId);
+                            const showAll =
+                              isSearching || expandedArchivedWs.has(ws.workspaceId);
+                            const displayed = showAll
+                              ? ws.visibleSessions
+                              : ws.visibleSessions.slice(0, ARCHIVED_WS_PAGE_SIZE);
+                            const hiddenCount = ws.visibleSessions.length - displayed.length;
+
+                            return (
+                              <View key={`arch-ws:${ws.workspaceId}`} style={{ gap: g.rowGap }}>
+                                <ArchivedWorkspaceRow
+                                  name={ws.name}
+                                  branch={ws.branch}
+                                  isWorkspaceArchived={ws.isWorkspaceArchived}
+                                  collapsed={wsCollapsed}
+                                  childCount={ws.visibleSessions.length}
+                                  showBranchBadges={settings.showBranchBadges}
+                                  g={g}
+                                  p={p}
+                                  onPress={() => {
+                                    if (ws.visibleSessions.length === 0 && ws.isWorkspaceArchived) {
+                                      void handleRestoreWorkspace(ws.workspaceId, ws.name);
+                                    } else {
+                                      toggleArchivedWorkspace(ws.workspaceId);
+                                    }
+                                  }}
+                                  onContextMenu={(x, y) =>
+                                    openArchivedWorkspaceContextMenu(x, y, ws)
+                                  }
+                                />
+                                {!wsCollapsed && displayed.length > 0 ? (
+                                  <View style={{ gap: g.rowGap }}>
+                                    {displayed.map((entry) => {
+                                      const s = entry.item;
+                                      const title = s.title?.trim() || "Untitled session";
+                                      const isAct = active.agent?.id === s.id;
+                                      return (
+                                        <ArchivedSessionRow
+                                          key={`arch-s:${s.id}`}
+                                          agentId={s.id}
+                                          hostId={archivedHostId}
+                                          provider={s.provider}
+                                          title={title}
+                                          depth={entry.depth}
+                                          isActive={isAct}
+                                          hoverActions={settings.hoverActions}
+                                          compact={layout.compact}
+                                          g={g}
+                                          p={p}
+                                          onPress={() => openArchivedSession(ws, s)}
+                                          onRename={() => {
+                                            if (archivedHostId) {
+                                              promptRenameSession(archivedHostId, s.id, title);
+                                            }
+                                          }}
+                                          onCopyId={() => copyWithToast(s.id, "agent ID")}
+                                          onContextMenu={(x, y) =>
+                                            openArchivedSessionContextMenu(x, y, ws, s)
+                                          }
+                                        />
+                                      );
+                                    })}
+                                    {hiddenCount > 0 ? (
+                                      <Pressable
+                                        accessibilityRole="button"
+                                        onPress={() =>
+                                          setExpandedArchivedWs((prev) => {
+                                            const next = new Set(prev);
+                                            next.add(ws.workspaceId);
+                                            return next;
+                                          })
+                                        }
+                                        style={({ pressed }) => ({
+                                          paddingLeft: g.railBaseX + 2 * g.indentStep - 8,
+                                          paddingVertical: 5,
+                                          opacity: pressed ? 0.6 : 0.85,
+                                        })}
+                                      >
+                                        <Text
+                                          style={{
+                                            color: p.foregroundMuted,
+                                            fontSize: g.subFontSize,
+                                          }}
+                                        >
+                                          Show {hiddenCount} more…
+                                        </Text>
+                                      </Pressable>
+                                    ) : null}
+                                  </View>
+                                ) : null}
+                              </View>
+                            );
+                          })}
+                        </View>
+                      ) : null}
+                    </View>
+                  );
+                })}
+              </View>
+            ) : null}
+          </View>
+        ) : null}
+
+        {hasNoResults ? (
+          <View style={{ paddingHorizontal: 16, paddingVertical: 24, alignItems: "center", gap: 6 }}>
+            <Text style={{ color: p.foregroundMuted, fontSize: g.fontSize }}>
+              {isSearching
+                ? isContentSearching
+                  ? "Searching…"
+                  : `No matches for "${trimmedQuery}"`
+                : "No workspaces yet"}
+            </Text>
+            {isSearching ? (
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => setSearchText("")}
+                style={({ pressed }) => ({
+                  paddingHorizontal: 10,
+                  paddingVertical: 5,
+                  borderRadius: 6,
+                  backgroundColor: pressed ? p.pressed : p.chipBg,
+                })}
+              >
+                <Text style={{ color: p.foreground, fontSize: g.subFontSize + 1 }}>
+                  Clear filter
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
+        ) : null}
+
+        {settings.hiddenProjects.length > 0 ? (
+          <View style={{ paddingHorizontal: 12, paddingTop: 4 }}>
+            <Pressable
+              accessibilityRole="button"
+              onPress={openFullSettings}
+              style={({ pressed }) => ({
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 6,
+                paddingVertical: 4,
+                opacity: pressed ? 0.6 : 0.75,
+              })}
+            >
+              <Icon name="EyeOff" size={12} color={p.foregroundMuted} />
+              <Text style={{ color: p.foregroundMuted, fontSize: g.subFontSize }}>
+                {settings.hiddenProjects.length} hidden{" "}
+                {settings.hiddenProjects.length === 1 ? "project" : "projects"}
+              </Text>
+            </Pressable>
+          </View>
+        ) : null}
+      </ScrollView>
+
+      <QuickControlsPopover
+        open={popoverOpen}
+        anchor={popoverAnchor}
+        compact={layout.compact}
+        settings={settings}
+        allExpanded={anyExpanded}
+        p={p}
+        onClose={() => setPopoverOpen(false)}
+        onChangeSearchScope={(searchScope) => update((cur) => ({ ...cur, searchScope }))}
+        onToggleSearchIncludeArchived={() =>
+          update((cur) => ({ ...cur, searchIncludeArchived: !cur.searchIncludeArchived }))
+        }
+        onChangeProjectSort={(projectSort) => update((cur) => ({ ...cur, projectSort }))}
+        onChangeWorkspaceSort={(workspaceSort) => update((cur) => ({ ...cur, workspaceSort }))}
+        onChangeSessionSort={(sessionSort) => update((cur) => ({ ...cur, sessionSort }))}
+        onToggleAllProjects={toggleExpandCollapseAll}
+        onOpenFullSettings={openFullSettings}
+      />
+
+      <ContextMenuHost
+        menu={menu}
+        compact={layout.compact}
+        onClose={() => setMenu(null)}
+        p={p}
+      />
+      <RenameModal dialog={renameDialog} onClose={() => setRenameDialog(null)} p={p} />
+      <ConfirmActionModal
+        dialog={confirmDialog}
+        onClose={() => setConfirmDialog(null)}
+        p={p}
+      />
+    </View>
+  );
+}
