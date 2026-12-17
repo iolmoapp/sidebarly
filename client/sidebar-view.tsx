@@ -28,6 +28,12 @@ import {
   useToast,
 } from "@getpaseo/plugin/client/ui";
 import {
+  maxIso,
+  mergePromptTimestampMaps,
+  resolveClientAgentLastActivityAt,
+  sortRefsByLastUserInputDesc,
+} from "../shared/activity";
+import {
   archivedChangedSub,
   deleteAgentRpc,
   deleteProjectRpc,
@@ -108,15 +114,6 @@ const CONTENT_SEARCH_DEBOUNCE_MS = 200;
 
 export const FOCUS_SEARCH_ACTION_ID = "focus-search";
 export const SETTINGS_SCREEN_ID = "settings";
-
-function compareAgentRecencyDesc(
-  a: { readonly lastActivityAt: string; readonly updatedAt: string },
-  b: { readonly lastActivityAt: string; readonly updatedAt: string },
-): number {
-  const aTime = a.lastActivityAt >= a.updatedAt ? a.lastActivityAt : a.updatedAt;
-  const bTime = b.lastActivityAt >= b.updatedAt ? b.lastActivityAt : b.updatedAt;
-  return bTime.localeCompare(aTime);
-}
 
 interface AgentMetaEntry extends SortableTabMeta {
   readonly ref: AgentRef;
@@ -492,10 +489,27 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
   }, [hosts]);
   const multiHost = onlineHostIds.length > 1;
 
-  // Archived data query + live daemon subscription invalidation.
+  // Archived data query + live daemon subscription for archived changes and lastUserMessageAt updates.
   const [archivedRev, setArchivedRev] = useState(0);
+  const [livePromptUpdates, setLivePromptUpdates] = useState<Record<string, string>>({});
+  const knownPromptAtRef = useRef(new Map<string, string>());
   useSubscription(archivedChangedSub, {}, (event) => {
-    setArchivedRev(event.rev);
+    setArchivedRev((prev) => (event.rev !== prev ? event.rev : prev));
+    if (event.promptUpdates && Object.keys(event.promptUpdates).length > 0) {
+      setLivePromptUpdates((prev) => {
+        let next: Record<string, string> | null = null;
+        for (const [id, ts] of Object.entries(event.promptUpdates!)) {
+          if (!ts) continue;
+          const existing = prev[id];
+          const best = existing ? maxIso(existing, ts) : ts;
+          if (best !== existing) {
+            if (!next) next = { ...prev };
+            next[id] = best;
+          }
+        }
+        return next ?? prev;
+      });
+    }
   });
 
   const getProtectedWorkspaceIdsRef = useRef<() => string[]>(() => []);
@@ -700,7 +714,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
 
   // Top status section: all non-grey native Paseo statuses, ordered:
   // 1) running (blue), 2) completed (green), 3) error (red), 4) other flagged (permission/amber, etc.)
-  // Each status bucket is sorted most-recent-first.
+  // Each status bucket is sorted most-recent-first by last user input timestamp in `topStatusSessions`.
   const workingAgentRefs = useAgents({
     where: (a) =>
       !a.background &&
@@ -708,7 +722,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
       a.attentionReason !== "error" &&
       a.attentionReason !== "permission" &&
       (a.status === "running" || a.status === "initializing" || a.backgroundWork.count > 0),
-    orderBy: compareAgentRecencyDesc,
+    orderBy: ["createdAt", "desc"],
   });
 
   const finishedAgentRefs = useAgents({
@@ -721,7 +735,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
       a.requiresAttention &&
       a.attentionReason !== "permission" &&
       a.attentionReason !== "error",
-    orderBy: compareAgentRecencyDesc,
+    orderBy: ["createdAt", "desc"],
   });
 
   const errorAgentRefs = useAgents({
@@ -729,7 +743,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
       !a.background &&
       a.attentionReason !== "permission" &&
       (a.status === "error" || a.attentionReason === "error"),
-    orderBy: compareAgentRecencyDesc,
+    orderBy: ["createdAt", "desc"],
   });
 
   const otherFlaggedAgentRefs = useAgents({
@@ -739,112 +753,145 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
         (a.attentionReason !== null &&
           a.attentionReason !== "finished" &&
           a.attentionReason !== "error")),
-    orderBy: compareAgentRecencyDesc,
+    orderBy: ["createdAt", "desc"],
   });
 
-  const activeAgentLastPromptAt = archivedQuery.data?.activeAgentLastPromptAt;
-  const archivedFetchedAtIso = useMemo(
-    () => (archivedQuery.dataUpdatedAt > 0 ? new Date(archivedQuery.dataUpdatedAt).toISOString() : ""),
-    [archivedQuery.dataUpdatedAt],
-  );
-
-  // Index per-workspace agent entries + parent relationships.
-  const { workspaceAgentIndex, agentWorkspaceKeyByAgentKey } = useMemo(() => {
-    const byWs = new Map<
-      string,
-      {
-        entries: AgentMetaEntry[];
-        allAgentKeys: Set<string>;
-        parentByAgentKey: Map<string, string | null>;
-        childrenByParentKey: Map<string, AgentMetaEntry[]>;
+  const activeAgentLastPromptAt = useMemo(() => {
+    const merged = mergePromptTimestampMaps(
+      archivedQuery.data?.activeAgentLastPromptAt,
+      livePromptUpdates,
+    );
+    const cache = knownPromptAtRef.current;
+    for (const [id, ts] of Object.entries(merged)) {
+      const prev = cache.get(id);
+      if (!prev || ts > prev) cache.set(id, ts);
+    }
+    for (const ws of archivedQuery.data?.workspaces ?? []) {
+      for (const s of ws.sessions) {
+        if (!s.lastActivityAt) continue;
+        const prev = cache.get(s.id);
+        if (!prev || s.lastActivityAt > prev) cache.set(s.id, s.lastActivityAt);
       }
-    >();
-    const wsByAgent = new Map<string, string>();
+    }
+    return merged;
+  }, [archivedQuery.data, livePromptUpdates]);
 
+  // If a local-host session becomes active without a prompt timestamp yet (e.g. native unarchive during reconnect),
+  // trigger one refresh so it settles on its authoritative lastUserMessageAt.
+  const queriedMissingAgentIdsRef = useRef(new Set<string>());
+  useEffect(() => {
+    const ownHostId = archivedQuery.data?.hostId;
+    if (!ownHostId || archivedQuery.isFetching) return;
+    let needsRefresh = false;
     for (const group of agentMetaGroups) {
       const ref = group.items[0];
-      if (!ref || !group.title) continue;
-      const [
-        workspaceKey = "",
-        parentRaw = "",
-        rawCreatedAt = "",
-        rawLastActivityAt = "",
-        runningFlag = "0",
-        provider = "",
-        sortTitle = "",
-        forkSourceCreatedAt = "",
-        forkSourceLastActivityAt = "",
-        forkSetupCompletedAt = "",
-      ] = group.title.split(KEY_SEP);
-      if (!workspaceKey) continue;
-
-      const createdAt = forkSourceCreatedAt || rawCreatedAt;
-      const rawActMs = Date.parse(rawLastActivityAt);
-      const setupAnchorMs = forkSetupCompletedAt
-        ? Date.parse(forkSetupCompletedAt) + 5_000
-        : Date.parse(rawCreatedAt) + 15_000;
-      const isInitialForkSetupBurst =
-        Boolean(forkSourceLastActivityAt) &&
-        runningFlag !== "1" &&
-        Number.isFinite(rawActMs) &&
-        Number.isFinite(setupAnchorMs) &&
-        rawActMs <= setupAnchorMs;
-
-      // Prefer real lastUserMessageAt over updatedAt so unarchiving/renaming/forking does not fake recency.
-      const serverPromptAt = activeAgentLastPromptAt?.[ref.id];
-      const hasLiveNewerActivity =
-        runningFlag === "1" ||
-        (!isInitialForkSetupBurst &&
-          archivedFetchedAtIso.length > 0 &&
-          rawLastActivityAt > archivedFetchedAtIso);
-      const lastActivityAt =
-        runningFlag === "1"
-          ? rawLastActivityAt
-          : serverPromptAt && !hasLiveNewerActivity
-            ? serverPromptAt
-            : isInitialForkSetupBurst
-              ? forkSourceLastActivityAt
-              : rawLastActivityAt;
-
-      wsByAgent.set(ref.key, workspaceKey);
-      const entry: AgentMetaEntry = {
-        ref,
-        itemKey: tabItemKeyForAgent(ref.id),
-        workspaceKey,
-        parentAgentKey: parentRaw || null,
-        provider,
-        createdAt,
-        lastActivityAt,
-        sortTitle,
-      };
-
-      let ws = byWs.get(workspaceKey);
-      if (!ws) {
-        ws = {
-          entries: [],
-          allAgentKeys: new Set(),
-          parentByAgentKey: new Map(),
-          childrenByParentKey: new Map(),
-        };
-        byWs.set(workspaceKey, ws);
+      if (!ref || ref.hostId !== ownHostId) continue;
+      if (ref.id in activeAgentLastPromptAt) {
+        queriedMissingAgentIdsRef.current.delete(ref.id);
+        continue;
       }
-      ws.entries.push(entry);
-      ws.allAgentKeys.add(ref.key);
-      ws.parentByAgentKey.set(ref.key, entry.parentAgentKey);
+      if (!queriedMissingAgentIdsRef.current.has(ref.id)) {
+        queriedMissingAgentIdsRef.current.add(ref.id);
+        needsRefresh = true;
+      }
     }
+    if (needsRefresh) invalidateArchived();
+  }, [
+    agentMetaGroups,
+    activeAgentLastPromptAt,
+    archivedQuery.data?.hostId,
+    archivedQuery.isFetching,
+    invalidateArchived,
+  ]);
 
-    for (const ws of byWs.values()) {
-      for (const entry of ws.entries) {
-        if (entry.parentAgentKey && ws.allAgentKeys.has(entry.parentAgentKey)) {
-          const list = ws.childrenByParentKey.get(entry.parentAgentKey) ?? [];
-          list.push(entry);
-          ws.childrenByParentKey.set(entry.parentAgentKey, list);
+  // Index per-workspace agent entries + parent relationships.
+  const { workspaceAgentIndex, agentWorkspaceKeyByAgentKey, agentLastActivityByAgentKey } =
+    useMemo(() => {
+      const byWs = new Map<
+        string,
+        {
+          entries: AgentMetaEntry[];
+          allAgentKeys: Set<string>;
+          parentByAgentKey: Map<string, string | null>;
+          childrenByParentKey: Map<string, AgentMetaEntry[]>;
+        }
+      >();
+      const wsByAgent = new Map<string, string>();
+      const activityByAgent = new Map<string, string>();
+
+      for (const group of agentMetaGroups) {
+        const ref = group.items[0];
+        if (!ref || !group.title) continue;
+        const [
+          workspaceKey = "",
+          parentRaw = "",
+          rawCreatedAt = "",
+          rawLastActivityAt = "",
+          runningFlag = "0",
+          provider = "",
+          sortTitle = "",
+          forkSourceCreatedAt = "",
+          forkSourceLastActivityAt = "",
+          forkSetupCompletedAt = "",
+        ] = group.title.split(KEY_SEP);
+        if (!workspaceKey) continue;
+
+        const createdAt = forkSourceCreatedAt || rawCreatedAt;
+        // Order strictly by last user input (never streaming/unarchive/open-tab updatedAt).
+        const lastActivityAt = resolveClientAgentLastActivityAt({
+          serverPromptAt: activeAgentLastPromptAt[ref.id],
+          cachedPromptAt: knownPromptAtRef.current.get(ref.id),
+          rawCreatedAt,
+          rawLastActivityAt,
+          forkSourceLastActivityAt,
+          forkSetupCompletedAt,
+          running: runningFlag === "1",
+        });
+
+        wsByAgent.set(ref.key, workspaceKey);
+        activityByAgent.set(ref.key, lastActivityAt);
+        const entry: AgentMetaEntry = {
+          ref,
+          itemKey: tabItemKeyForAgent(ref.id),
+          workspaceKey,
+          parentAgentKey: parentRaw || null,
+          provider,
+          createdAt,
+          lastActivityAt,
+          sortTitle,
+        };
+
+        let ws = byWs.get(workspaceKey);
+        if (!ws) {
+          ws = {
+            entries: [],
+            allAgentKeys: new Set(),
+            parentByAgentKey: new Map(),
+            childrenByParentKey: new Map(),
+          };
+          byWs.set(workspaceKey, ws);
+        }
+        ws.entries.push(entry);
+        ws.allAgentKeys.add(ref.key);
+        ws.parentByAgentKey.set(ref.key, entry.parentAgentKey);
+      }
+
+      for (const ws of byWs.values()) {
+        for (const entry of ws.entries) {
+          if (entry.parentAgentKey && ws.allAgentKeys.has(entry.parentAgentKey)) {
+            const list = ws.childrenByParentKey.get(entry.parentAgentKey) ?? [];
+            list.push(entry);
+            ws.childrenByParentKey.set(entry.parentAgentKey, list);
+          }
         }
       }
-    }
 
-    return { workspaceAgentIndex: byWs, agentWorkspaceKeyByAgentKey: wsByAgent };
-  }, [agentMetaGroups, activeAgentLastPromptAt, archivedFetchedAtIso]);
+      return {
+        workspaceAgentIndex: byWs,
+        agentWorkspaceKeyByAgentKey: wsByAgent,
+        agentLastActivityByAgentKey: activityByAgent,
+      };
+    }, [agentMetaGroups, activeAgentLastPromptAt]);
 
   const availableProviders = useMemo(() => {
     const set = new Set<string>();
@@ -908,8 +955,14 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
       readonly projectKey: string | null;
     }[] = [];
     const seen = new Set<string>();
+    const getLastUserInputAt = (ref: AgentRef): string =>
+      activeAgentLastPromptAt[ref.id] ??
+      knownPromptAtRef.current.get(ref.id) ??
+      agentLastActivityByAgentKey.get(ref.key) ??
+      "";
     const append = (refs: readonly AgentRef[]) => {
-      for (const ref of refs) {
+      const ordered = sortRefsByLastUserInputDesc(refs, getLastUserInputAt);
+      for (const ref of ordered) {
         if (seen.has(ref.key)) continue;
         if (matchedActiveAgentKeys !== null && !matchedActiveAgentKeys.has(ref.key)) continue;
         seen.add(ref.key);
@@ -929,6 +982,8 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     errorAgentRefs,
     otherFlaggedAgentRefs,
     matchedActiveAgentKeys,
+    activeAgentLastPromptAt,
+    agentLastActivityByAgentKey,
     agentWorkspaceKeyByAgentKey,
     projectKeyByWorkspaceKey,
   ]);

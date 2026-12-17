@@ -239,5 +239,8 @@ export const launchTerminalRpc = defineRpc({
 export const archivedChangedSub = defineSubscription({
   name: "sidebarly.archived.changed",
   input: z.object({}),
-  event: z.object({ rev: z.number() }),
+  event: z.object({
+    rev: z.number(),
+    promptUpdates: z.record(z.string(), z.string()).optional(),
+  }),
 });

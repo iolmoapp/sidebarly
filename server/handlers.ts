@@ -21,6 +21,7 @@ import type {
   unarchiveAgentRpc,
   unarchiveWorkspaceSessionsRpc,
 } from "../shared/rpc";
+import { maxIso, resolveServerAgentPromptAt, toIsoString } from "../shared/activity";
 import { resolvePaseoHome, type LocalDaemonClient, type LocalDaemonPool } from "./local-daemon";
 
 const MAX_ACTIVE_WORKSPACE_PAGES = 5;
@@ -65,18 +66,6 @@ function fallbackProjectName(cwd: string): string {
   if (!trimmed || trimmed === "/") return "/";
   const parts = trimmed.split(/[\\/]/).filter(Boolean);
   return parts[parts.length - 1] ?? trimmed;
-}
-
-function maxIso(a: string | null | undefined, b: string | null | undefined): string {
-  const left = a ?? "";
-  const right = b ?? "";
-  return left >= right ? left : right;
-}
-
-function toIsoString(value: unknown): string | null {
-  if (typeof value === "string" && value.length > 0) return value;
-  if (value instanceof Date) return value.toISOString();
-  return null;
 }
 
 function deletedWorkspacesFilePath(): string {
@@ -815,12 +804,7 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
           const ag = entry.agent;
           if (ag.archivedAt || ag.background) continue;
           if (ag.workspaceId) activeAgentWsIds.add(ag.workspaceId);
-          const labels = ag.labels ?? {};
-          const sourceCreatedAt = toIsoString(labels["forkly.sourceCreatedAt"]);
-          const sourceLastActivityAt = toIsoString(labels["forkly.sourceLastActivityAt"]);
-          const effectiveCreatedAt = sourceCreatedAt ?? toIsoString(ag.createdAt);
-          const promptAt =
-            toIsoString(ag.lastUserMessageAt) ?? sourceLastActivityAt ?? effectiveCreatedAt;
+          const promptAt = resolveServerAgentPromptAt(ag);
           if (promptAt) activeAgentLastPromptAt[ag.id] = promptAt;
         }
         if (!res.pageInfo?.hasMore || !res.pageInfo.nextCursor) break;
@@ -961,12 +945,10 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
           const wsId = ag.workspaceId || `cwd:${ag.cwd}`;
           const labels = ag.labels ?? {};
           const sourceCreatedAt = toIsoString(labels["forkly.sourceCreatedAt"]);
-          const sourceLastActivityAt = toIsoString(labels["forkly.sourceLastActivityAt"]);
           const createdAt = sourceCreatedAt ?? toIsoString(ag.createdAt) ?? archivedAt;
           const updatedAt = toIsoString(ag.updatedAt) ?? archivedAt;
-          const lastUserAt = toIsoString(ag.lastUserMessageAt);
           // Prefer real prompt activity over updatedAt so archiving/renaming/forking never inflates recency.
-          const lastActivityAt = lastUserAt ?? sourceLastActivityAt ?? createdAt;
+          const lastActivityAt = resolveServerAgentPromptAt(ag) ?? createdAt;
           const parentAgentId =
             typeof ag.labels?.["paseo.parent-agent-id"] === "string"
               ? ag.labels["paseo.parent-agent-id"]
