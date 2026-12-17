@@ -1408,8 +1408,8 @@ export const TerminalRow = memo(function TerminalRow({
           numberOfLines={1}
           style={{
             flex: 1,
-            color: isActive ? p.foreground : p.foregroundMuted,
-            fontSize: g.fontSize - 0.5,
+            color: p.foreground,
+            fontSize: g.fontSize,
             fontWeight: isActive ? "600" : "400",
           }}
         >

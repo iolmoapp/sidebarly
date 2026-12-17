@@ -1,14 +1,45 @@
 import { Platform } from "react-native";
 
 // This plugin typechecks without the DOM library. Declare only what this module uses.
+interface WebElement {
+  blur?: () => void;
+  closest?: (selector: string) => unknown;
+}
+
+interface WebDocument {
+  activeElement?: WebElement | null;
+}
+
+interface WebNavigator {
+  platform?: string;
+  userAgent?: string;
+}
+
+interface WebKeyboardEventInit {
+  key: string;
+  code: string;
+  shiftKey?: boolean;
+  metaKey?: boolean;
+  ctrlKey?: boolean;
+  altKey?: boolean;
+  bubbles?: boolean;
+  cancelable?: boolean;
+}
+
+type WebKeyboardEventCtor = new (type: string, init?: WebKeyboardEventInit) => unknown;
+
 interface WebWindow {
   innerWidth?: number;
   innerHeight?: number;
+  navigator?: WebNavigator;
+  KeyboardEvent?: WebKeyboardEventCtor;
   addEventListener(type: string, listener: (event: { key?: string }) => void): void;
   removeEventListener(type: string, listener: (event: { key?: string }) => void): void;
+  dispatchEvent?(event: unknown): boolean;
 }
 
 declare const window: WebWindow | undefined;
+declare const document: WebDocument | undefined;
 
 export function getViewportSize(): { width: number; height: number } {
   if (Platform.OS === "web" && typeof window !== "undefined") {
@@ -49,4 +80,45 @@ export function webContextMenuProps(
       onContextMenu(event.clientX, event.clientY);
     },
   };
+}
+
+/**
+ * Triggers Paseo's built-in workspace new-tab shortcut (`Cmd/Ctrl+Shift+A` for new draft Agent,
+ * `Cmd/Ctrl+Shift+B` for new Browser) because `workspaceLayout.open` cannot open `paseo/draft`
+ * or parameterless `paseo/browser`. Returns true only when Paseo handled the event (`preventDefault`).
+ */
+export function triggerWorkspaceNewTabShortcut(kind: "agent" | "browser"): boolean {
+  if (
+    Platform.OS !== "web" ||
+    typeof window === "undefined" ||
+    typeof window.dispatchEvent !== "function" ||
+    typeof window.KeyboardEvent !== "function"
+  ) {
+    return false;
+  }
+  const platformHint = `${window.navigator?.platform ?? ""} ${window.navigator?.userAgent ?? ""}`;
+  const isMac = /mac/i.test(platformHint);
+  // Non-Mac Ctrl+Shift+A/B bindings require focusScope !== "terminal".
+  if (!isMac && typeof document !== "undefined") {
+    const activeEl = document.activeElement;
+    if (
+      activeEl &&
+      typeof activeEl.closest === "function" &&
+      (activeEl.closest("[data-testid='terminal-surface']") || activeEl.closest(".xterm"))
+    ) {
+      activeEl.blur?.();
+    }
+  }
+  const key = kind === "agent" ? "a" : "b";
+  const code = kind === "agent" ? "KeyA" : "KeyB";
+  const event = new window.KeyboardEvent("keydown", {
+    key,
+    code,
+    shiftKey: true,
+    metaKey: isMac,
+    ctrlKey: !isMac,
+    bubbles: true,
+    cancelable: true,
+  });
+  return !window.dispatchEvent(event);
 }

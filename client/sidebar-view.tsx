@@ -102,9 +102,22 @@ import {
   type RowUrgency,
 } from "./tree-rows";
 import { useSidebarlyPrefs } from "./use-prefs";
+import { triggerWorkspaceNewTabShortcut } from "./web";
 import { useFocusedTab, useSidebarlyHost } from "./workspace-layout";
 
 const UNGROUPED_PROJECT_KEY = "__sidebarly_ungrouped__";
+const PROMPT_SENTINEL = "{{{prompt}}}";
+
+/** Matches Paseo's `resolveTerminalProfileLaunch(profile, "")` prompt-arg stripping. */
+function cleanTerminalProfileArgs(args?: readonly string[]): string[] {
+  return (args ?? []).flatMap((arg) => {
+    if (arg === PROMPT_SENTINEL) return [];
+    const eqIdx = arg.indexOf("=");
+    if (eqIdx > 0 && arg.slice(eqIdx + 1) === PROMPT_SENTINEL) return [];
+    const replaced = arg.split(PROMPT_SENTINEL).join("").trim();
+    return replaced.length > 0 ? [replaced] : [];
+  });
+}
 const PINNED_SECTION_KEY = "__sidebarly_pinned__";
 const KEY_SEP = "\u0000";
 const EMPTY_TERM_ENTRIES: readonly TerminalEntry[] = [];
@@ -584,6 +597,269 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
   const activeAgentKey =
     activeTerminalId !== null || activeNonSessionTab ? null : (active.agent?.key ?? null);
 
+  // Open a new draft Agent or Browser tab in a workspace via Paseo's native workspace shortcut
+  // (workspaceLayout.open cannot open paseo/draft or parameterless paseo/browser).
+  const pendingNewTabShortcutRef = useRef<{
+    readonly wsRef: WorkspaceRef;
+    readonly kind: "agent" | "browser";
+    readonly expiresAt: number;
+  } | null>(null);
+  const newTabShortcutTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearNewTabShortcutTimer = useCallback(() => {
+    if (newTabShortcutTimerRef.current !== null) {
+      clearTimeout(newTabShortcutTimerRef.current);
+      newTabShortcutTimerRef.current = null;
+    }
+  }, []);
+
+  const dispatchShortcutWithRetries = useCallback(
+    (wsRef: WorkspaceRef, kind: "agent" | "browser", delaysMs: readonly number[]) => {
+      clearNewTabShortcutTimer();
+      const attempt = (idx: number) => {
+        const delay = delaysMs[idx];
+        if (delay === undefined) return;
+        newTabShortcutTimerRef.current = setTimeout(() => {
+          newTabShortcutTimerRef.current = null;
+          if (triggerWorkspaceNewTabShortcut(kind)) return;
+          if (idx === 0) {
+            // Re-focus workspace in case Settings or a plugin screen was covering it.
+            navigation.openWorkspace(wsRef);
+          }
+          if (idx + 1 < delaysMs.length) {
+            attempt(idx + 1);
+            return;
+          }
+          toast.show(
+            kind === "agent"
+              ? "Use the workspace + menu to start a new Agent"
+              : "Use the workspace + menu to open a Browser tab",
+          );
+        }, delay);
+      };
+      attempt(0);
+    },
+    [clearNewTabShortcutTimer, navigation, toast],
+  );
+
+  useEffect(() => {
+    const pending = pendingNewTabShortcutRef.current;
+    if (!pending) return;
+    if (Date.now() > pending.expiresAt) {
+      pendingNewTabShortcutRef.current = null;
+      return;
+    }
+    if (activeWorkspaceKey !== pending.wsRef.key) return;
+    pendingNewTabShortcutRef.current = null;
+    dispatchShortcutWithRetries(pending.wsRef, pending.kind, [60, 180, 360]);
+  }, [activeWorkspaceKey, dispatchShortcutWithRetries]);
+
+  const triggerNewTabInWorkspace = useCallback(
+    (wsRef: WorkspaceRef, kind: "agent" | "browser") => {
+      dismiss();
+      if (activeWorkspaceKey === wsRef.key) {
+        pendingNewTabShortcutRef.current = null;
+        dispatchShortcutWithRetries(wsRef, kind, [30, 120, 280]);
+        return;
+      }
+      clearNewTabShortcutTimer();
+      pendingNewTabShortcutRef.current = {
+        wsRef,
+        kind,
+        expiresAt: Date.now() + 4000,
+      };
+      navigation.openWorkspace(wsRef);
+    },
+    [activeWorkspaceKey, clearNewTabShortcutTimer, dismiss, dispatchShortcutWithRetries, navigation],
+  );
+
+  // Open newly created terminals using the live TerminalRef from `useTerminals`
+  // (Paseo's `navigation.openTerminal` matches refs by object identity, and immediate
+  // `workspaceLayout.open` before hydration can be pruned by `reconcileTabs`).
+  const focusedTabRef = useRef(focusedTab);
+  focusedTabRef.current = focusedTab;
+  const allTerminalsByWsRef = useRef(allTerminalsByWs);
+  allTerminalsByWsRef.current = allTerminalsByWs;
+
+  const pendingTerminalOpenRef = useRef<{
+    readonly wsRef: WorkspaceRef;
+    readonly terminalId: string;
+    readonly expiresAt: number;
+  } | null>(null);
+  const terminalFallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const terminalRefocusTimersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
+  const refocusTargetTerminalIdRef = useRef<string | null>(null);
+
+  const clearTerminalRefocusTimers = useCallback(() => {
+    for (const timer of terminalRefocusTimersRef.current) clearTimeout(timer);
+    terminalRefocusTimersRef.current = [];
+    refocusTargetTerminalIdRef.current = null;
+  }, []);
+
+  const clearTerminalFallbackTimer = useCallback(() => {
+    if (terminalFallbackTimerRef.current !== null) {
+      clearTimeout(terminalFallbackTimerRef.current);
+      terminalFallbackTimerRef.current = null;
+    }
+  }, []);
+
+  const findLiveTerminalRef = useCallback(
+    (hostId: string, wsKey: string, terminalId: string): TerminalRef | null => {
+      const wsEntries = allTerminalsByWsRef.current.get(wsKey);
+      if (wsEntries) {
+        const hit = wsEntries.find((e) => e.ref.id === terminalId && e.ref.hostId === hostId);
+        if (hit) return hit.ref;
+      }
+      for (const entries of allTerminalsByWsRef.current.values()) {
+        const hit = entries.find((e) => e.ref.id === terminalId && e.ref.hostId === hostId);
+        if (hit) return hit.ref;
+      }
+      return null;
+    },
+    [],
+  );
+
+  const openAndEnsureTerminalFocused = useCallback(
+    (wsRef: WorkspaceRef, terminalId: string, termRef: TerminalRef) => {
+      clearTerminalFallbackTimer();
+      clearTerminalRefocusTimers();
+      navigation.openTerminal(termRef);
+      dismiss();
+      refocusTargetTerminalIdRef.current = terminalId;
+      for (const delay of [180, 450]) {
+        const timer = setTimeout(() => {
+          if (
+            refocusTargetTerminalIdRef.current !== terminalId ||
+            focusedTabRef.current?.terminalId === terminalId
+          ) {
+            return;
+          }
+          const latestRef = findLiveTerminalRef(wsRef.hostId, wsRef.key, terminalId);
+          if (latestRef) navigation.openTerminal(latestRef);
+        }, delay);
+        terminalRefocusTimersRef.current.push(timer);
+      }
+    },
+    [clearTerminalFallbackTimer, clearTerminalRefocusTimers, dismiss, findLiveTerminalRef, navigation],
+  );
+
+  useEffect(() => {
+    if (
+      refocusTargetTerminalIdRef.current !== null &&
+      focusedTab?.terminalId === refocusTargetTerminalIdRef.current
+    ) {
+      clearTerminalRefocusTimers();
+    }
+  }, [focusedTab?.terminalId, clearTerminalRefocusTimers]);
+
+  useEffect(() => {
+    const pending = pendingTerminalOpenRef.current;
+    if (!pending) return;
+    if (Date.now() > pending.expiresAt) {
+      pendingTerminalOpenRef.current = null;
+      clearTerminalFallbackTimer();
+      return;
+    }
+    const liveRef = findLiveTerminalRef(
+      pending.wsRef.hostId,
+      pending.wsRef.key,
+      pending.terminalId,
+    );
+    if (!liveRef) return;
+    pendingTerminalOpenRef.current = null;
+    openAndEnsureTerminalFocused(pending.wsRef, pending.terminalId, liveRef);
+  }, [allTerminalsByWs, clearTerminalFallbackTimer, findLiveTerminalRef, openAndEnsureTerminalFocused]);
+
+  useEffect(() => {
+    return () => {
+      clearNewTabShortcutTimer();
+      clearTerminalFallbackTimer();
+      clearTerminalRefocusTimers();
+    };
+  }, [clearNewTabShortcutTimer, clearTerminalFallbackTimer, clearTerminalRefocusTimers]);
+
+  const launchAndOpenWorkspaceTerminal = useCallback(
+    async (
+      target: { readonly wsRef: WorkspaceRef; readonly directory: string },
+      options?: {
+        readonly name?: string;
+        readonly command?: string;
+        readonly args?: readonly string[];
+      },
+    ) => {
+      const cleanedArgs = cleanTerminalProfileArgs(options?.args);
+
+      let terminalId: string;
+      try {
+        const created = await paseo.workspaces.ref(target.wsRef).terminals.create({
+          cwd: target.directory,
+          ...(options?.name ? { name: options.name } : {}),
+          ...(options?.command ? { command: options.command } : {}),
+          ...(cleanedArgs.length > 0 ? { args: cleanedArgs } : {}),
+        });
+        terminalId = created.id;
+      } catch {
+        const fallback = await launchTerminal({
+          hostId: target.wsRef.hostId,
+          workspaceId: target.wsRef.id,
+          directory: target.directory,
+          ...(options?.name ? { name: options.name } : {}),
+          ...(options?.command ? { command: options.command } : {}),
+          ...(cleanedArgs.length > 0 ? { args: cleanedArgs } : {}),
+        });
+        terminalId = fallback.terminalId;
+      }
+
+      const liveRef = findLiveTerminalRef(target.wsRef.hostId, target.wsRef.key, terminalId);
+      if (liveRef) {
+        pendingTerminalOpenRef.current = null;
+        openAndEnsureTerminalFocused(target.wsRef, terminalId, liveRef);
+        return;
+      }
+
+      clearTerminalFallbackTimer();
+      clearTerminalRefocusTimers();
+      pendingTerminalOpenRef.current = {
+        wsRef: target.wsRef,
+        terminalId,
+        expiresAt: Date.now() + 8000,
+      };
+      if (activeWorkspaceKey !== target.wsRef.key) {
+        navigation.openWorkspace(target.wsRef);
+      }
+      dismiss();
+
+      // Safety fallback only for older hosts without `terminalCollection` push updates.
+      terminalFallbackTimerRef.current = setTimeout(() => {
+        terminalFallbackTimerRef.current = null;
+        if (pendingTerminalOpenRef.current?.terminalId !== terminalId) return;
+        pendingTerminalOpenRef.current = null;
+        if (workspaceLayout) {
+          try {
+            workspaceLayout(target.wsRef.id).open(
+              { panelId: "paseo/terminal", params: { terminalId } },
+              { intent: "reveal" },
+            );
+          } catch {
+            // Ignore when workspace belongs to another host or is unavailable.
+          }
+        }
+      }, 1200);
+    },
+    [
+      paseo,
+      launchTerminal,
+      findLiveTerminalRef,
+      openAndEnsureTerminalFocused,
+      clearTerminalFallbackTimer,
+      clearTerminalRefocusTimers,
+      activeWorkspaceKey,
+      navigation,
+      dismiss,
+      workspaceLayout,
+    ],
+  );
+
   // 1. Projects
   const allProjectRefs = useProjects({ orderBy: ["displayName", "asc"] });
   const activeProjectIdsSet = useMemo(
@@ -892,6 +1168,95 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
         agentLastActivityByAgentKey: activityByAgent,
       };
     }, [agentMetaGroups, activeAgentLastPromptAt]);
+
+  // Open newly unarchived agents in their workspace's top tab bar (Paseo keeps closed/archived
+  // agent IDs in `hiddenAgentIdsByWorkspace`, which `workspaceLayout.open` clears).
+  const pendingUnarchivedTabsRef = useRef(
+    new Map<string, { readonly workspaceId: string; readonly expiresAt: number }>(),
+  );
+  const seenArchivedAgentIdsRef = useRef(new Map<string, string>());
+
+  const openUnarchivedAgentTabInLayout = useCallback(
+    (workspaceId: string, agentId: string): boolean => {
+      if (!workspaceLayout) return false;
+      try {
+        const handle = workspaceLayout(workspaceId);
+        const alreadyOpen = handle
+          .get()
+          .tabs.some(
+            (tab) => tab.panelId === "paseo/agent" && String(tab.params.agentId ?? "") === agentId,
+          );
+        if (alreadyOpen) return true;
+        handle.open({ panelId: "paseo/agent", params: { agentId } }, { intent: "background" });
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [workspaceLayout],
+  );
+
+  const queueUnarchivedAgentTabs = useCallback(
+    (workspaceId: string, agentIds: readonly string[], openNow: boolean) => {
+      if (!workspaceLayout || agentIds.length === 0) return;
+      const expiresAt = Date.now() + 10_000;
+      for (const agentId of agentIds) {
+        pendingUnarchivedTabsRef.current.set(agentId, { workspaceId, expiresAt });
+        if (openNow) {
+          openUnarchivedAgentTabInLayout(workspaceId, agentId);
+        }
+      }
+    },
+    [workspaceLayout, openUnarchivedAgentTabInLayout],
+  );
+
+  useEffect(() => {
+    for (const ws of archivedQuery.data?.workspaces ?? []) {
+      for (const session of ws.sessions) {
+        seenArchivedAgentIdsRef.current.set(session.id, ws.workspaceId);
+      }
+    }
+  }, [archivedQuery.data]);
+
+  useEffect(() => {
+    if (
+      pendingUnarchivedTabsRef.current.size === 0 &&
+      seenArchivedAgentIdsRef.current.size === 0
+    ) {
+      return;
+    }
+
+    const liveWsIdByAgentId = new Map<string, string>();
+    for (const [wsKey, wsAgents] of workspaceAgentIndex) {
+      const wsId = activeWorkspaceRefByKey.get(wsKey)?.id;
+      if (!wsId) continue;
+      for (const entry of wsAgents.entries) {
+        liveWsIdByAgentId.set(entry.ref.id, wsId);
+      }
+    }
+
+    const now = Date.now();
+    for (const [agentId, pending] of pendingUnarchivedTabsRef.current) {
+      if (now > pending.expiresAt) {
+        pendingUnarchivedTabsRef.current.delete(agentId);
+        continue;
+      }
+      const liveWsId = liveWsIdByAgentId.get(agentId);
+      if (!liveWsId) continue;
+      if (openUnarchivedAgentTabInLayout(liveWsId, agentId)) {
+        pendingUnarchivedTabsRef.current.delete(agentId);
+        seenArchivedAgentIdsRef.current.delete(agentId);
+      }
+    }
+
+    for (const [agentId, prevWsId] of seenArchivedAgentIdsRef.current) {
+      const liveWsId = liveWsIdByAgentId.get(agentId);
+      if (!liveWsId) continue;
+      if (openUnarchivedAgentTabInLayout(liveWsId || prevWsId, agentId)) {
+        seenArchivedAgentIdsRef.current.delete(agentId);
+      }
+    }
+  }, [workspaceAgentIndex, activeWorkspaceRefByKey, openUnarchivedAgentTabInLayout]);
 
   const availableProviders = useMemo(() => {
     const set = new Set<string>();
@@ -2022,6 +2387,9 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
           workspaceId: ws.workspaceId,
           agentIds,
         });
+        if (res.unarchivedCount > 0) {
+          queueUnarchivedAgentTabs(ws.workspaceId, agentIds, res.failedCount === 0);
+        }
         invalidateArchived();
         if (res.failedCount > 0) {
           toast.show(
@@ -2036,7 +2404,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
         toast.error(err instanceof Error ? err.message : "Could not unarchive sessions");
       }
     },
-    [archivedHostId, unarchiveWorkspaceSessions, invalidateArchived, toast],
+    [archivedHostId, unarchiveWorkspaceSessions, queueUnarchivedAgentTabs, invalidateArchived, toast],
   );
 
   const handleUnarchiveWorkspace = useCallback(
@@ -2073,6 +2441,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
           workspaceId: ws.workspaceId,
           isWorkspaceArchived: ws.isWorkspaceArchived,
         });
+        queueUnarchivedAgentTabs(ws.workspaceId, [session.id], !ws.isWorkspaceArchived);
         invalidateArchived();
         toast.show(
           ws.isWorkspaceArchived
@@ -2083,7 +2452,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
         toast.error(err instanceof Error ? err.message : "Could not unarchive session");
       }
     },
-    [archivedHostId, unarchiveAgent, invalidateArchived, toast],
+    [archivedHostId, unarchiveAgent, queueUnarchivedAgentTabs, invalidateArchived, toast],
   );
 
   const promptRenameArchivedWorkspace = useCallback(
@@ -3527,39 +3896,30 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
             update((cur) => ({ ...cur, archivedSectionCollapsed: false }));
             return;
           }
+          if (item.id === "tab:agent") {
+            triggerNewTabInWorkspace(target.wsRef, "agent");
+            return;
+          }
+          if (item.id === "tab:browser") {
+            triggerNewTabInWorkspace(target.wsRef, "browser");
+            return;
+          }
           if (item.id === "tab:terminal") {
-            if (activeWorkspaceKey !== target.wsRef.key) {
-              navigation.openWorkspace(target.wsRef);
-            }
-            void launchTerminal({
-              hostId: target.wsRef.hostId,
-              workspaceId: target.wsRef.id,
-              directory: target.directory,
-            })
-              .then(({ terminalId }) => {
-                navigation.openTerminal({
-                  kind: "terminal",
-                  hostId: target.wsRef.hostId,
-                  id: terminalId,
-                  key: `${target.wsRef.hostId}:${terminalId}`,
-                });
-                dismiss();
-              })
-              .catch((err) => {
-                toast.error(err instanceof Error ? err.message : "Could not open terminal");
-              });
+            void launchAndOpenWorkspaceTerminal(target).catch((err) => {
+              toast.error(err instanceof Error ? err.message : "Could not open terminal");
+            });
             return;
           }
           if (item.panelId) {
-            if (activeWorkspaceKey !== target.wsRef.key) {
-              navigation.openWorkspace(target.wsRef);
-            }
             if (workspaceLayout) {
               try {
                 workspaceLayout(target.wsRef.id).open(
                   { panelId: item.panelId },
                   { intent: "new" },
                 );
+                if (activeWorkspaceKey !== target.wsRef.key) {
+                  navigation.openWorkspace(target.wsRef);
+                }
                 dismiss();
                 return;
               } catch {
@@ -3572,29 +3932,13 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
         onSelectProfile={(profile: TerminalProfileItem) => {
           const target = newTabMenuTarget;
           if (!target) return;
-          if (activeWorkspaceKey !== target.wsRef.key) {
-            navigation.openWorkspace(target.wsRef);
-          }
-          void launchTerminal({
-            hostId: target.wsRef.hostId,
-            workspaceId: target.wsRef.id,
-            directory: target.directory,
+          void launchAndOpenWorkspaceTerminal(target, {
             name: profile.name,
             command: profile.command,
             args: profile.args,
-          })
-            .then(({ terminalId }) => {
-              navigation.openTerminal({
-                kind: "terminal",
-                hostId: target.wsRef.hostId,
-                id: terminalId,
-                key: `${target.wsRef.hostId}:${terminalId}`,
-              });
-              dismiss();
-            })
-            .catch((err) => {
-              toast.error(err instanceof Error ? err.message : `Could not launch ${profile.name}`);
-            });
+          }).catch((err) => {
+            toast.error(err instanceof Error ? err.message : `Could not launch ${profile.name}`);
+          });
         }}
         onEditProfiles={undefined}
       />

@@ -1369,18 +1369,24 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
       knownItems?: Array<{ id?: string; label?: string; source?: string; kind?: string }>;
     }
     let pillsMenu: PillsNewTabMenuRaw | null = null;
-    try {
-      const rawPills = await readFile(
-        path.join(home, "plugin-settings", "pills", "pills.json"),
-        "utf8",
-      );
-      const parsed = JSON.parse(rawPills) as {
-        values?: { newTabMenu?: PillsNewTabMenuRaw };
-        newTabMenu?: PillsNewTabMenuRaw;
-      };
-      pillsMenu = parsed.values?.newTabMenu ?? parsed.newTabMenu ?? null;
-    } catch {
-      pillsMenu = null;
+    for (const [pluginDir, fileName] of [
+      ["pillsly", "pillsly.json"],
+      ["pills", "pills.json"],
+    ] as const) {
+      try {
+        const rawPills = await readFile(
+          path.join(home, "plugin-settings", pluginDir, fileName),
+          "utf8",
+        );
+        const parsed = JSON.parse(rawPills) as {
+          values?: { newTabMenu?: PillsNewTabMenuRaw };
+          newTabMenu?: PillsNewTabMenuRaw;
+        };
+        pillsMenu = parsed.values?.newTabMenu ?? parsed.newTabMenu ?? null;
+        if (pillsMenu) break;
+      } catch {
+        // Try next settings path.
+      }
     }
 
     const pillsActive = Boolean(pillsMenu && pillsMenu.enabled !== false);
@@ -1499,9 +1505,14 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
     input: RpcInput<typeof launchTerminalRpc>,
   ): Promise<RpcOutput<typeof launchTerminalRpc>> {
     await verifyOwnHost(input.hostId);
-    const cleanedArgs = (input.args ?? [])
-      .map((arg) => arg.replace(/\{\{\{[^}]*\}\}\}/g, "").trim())
-      .filter((arg) => arg.length > 0);
+    const promptSentinel = "{{{prompt}}}";
+    const cleanedArgs = (input.args ?? []).flatMap((arg) => {
+      if (arg === promptSentinel) return [];
+      const eqIdx = arg.indexOf("=");
+      if (eqIdx > 0 && arg.slice(eqIdx + 1) === promptSentinel) return [];
+      const replaced = arg.split(promptSentinel).join("").trim();
+      return replaced.length > 0 ? [replaced] : [];
+    });
 
     const created = await pool.call(
       (daemon) =>
