@@ -298,20 +298,24 @@ function RowHoverButtons({
   onRename,
   onCopyId,
   onArchive,
+  onDelete,
   onButtonHoverChange,
   archiveLabel,
   archiveIcon = "Archive",
-  archiveDanger = true,
+  archiveDanger = false,
+  deleteLabel,
   p,
 }: {
   itemLabel: string;
   onRename?: () => void;
   onCopyId?: () => void;
   onArchive?: () => void;
+  onDelete?: () => void;
   onButtonHoverChange?: (id: string, hovered: boolean) => void;
   archiveLabel?: string;
   archiveIcon?: string;
   archiveDanger?: boolean;
+  deleteLabel?: string;
   p: SidebarPalette;
 }) {
   return (
@@ -353,6 +357,19 @@ function RowHoverButtons({
           danger={archiveDanger}
         />
       ) : null}
+      {onDelete ? (
+        <ActionIconButton
+          icon="Trash2"
+          label={deleteLabel ?? `Delete ${itemLabel}`}
+          onPress={onDelete}
+          onHoverChange={
+            onButtonHoverChange ? (h) => onButtonHoverChange("delete", h) : undefined
+          }
+          p={p}
+          size={12.5}
+          danger
+        />
+      ) : null}
     </View>
   );
 }
@@ -364,9 +381,11 @@ function WorkspaceHoverButtons({
   onRename,
   onCopyPath,
   onArchiveOrRestore,
+  onDelete,
   archiveIcon,
   archiveLabel,
   archiveDanger,
+  deleteLabel,
   onButtonHoverChange,
   p,
 }: {
@@ -376,9 +395,11 @@ function WorkspaceHoverButtons({
   onRename?: () => void;
   onCopyPath?: () => void;
   onArchiveOrRestore?: () => void;
+  onDelete?: () => void;
   archiveIcon: string;
   archiveLabel: string;
   archiveDanger: boolean;
+  deleteLabel?: string;
   onButtonHoverChange: (id: string, hovered: boolean) => void;
   p: SidebarPalette;
 }) {
@@ -426,6 +447,17 @@ function WorkspaceHoverButtons({
           danger={archiveDanger}
         />
       ) : null}
+      {onDelete ? (
+        <ActionIconButton
+          icon="Trash2"
+          label={deleteLabel ?? `Delete ${itemLabel}`}
+          onPress={onDelete}
+          onHoverChange={(h) => onButtonHoverChange("delete", h)}
+          p={p}
+          size={12.5}
+          danger
+        />
+      ) : null}
     </View>
   );
 }
@@ -438,10 +470,13 @@ interface ProjectHeaderBaseProps {
   collapsedUrgency: RowUrgency;
   workspaceCount: number;
   muted?: boolean;
+  compact?: boolean;
   g: SidebarGeometry;
   p: SidebarPalette;
   onToggle(): void;
   onNewWorkspace?: () => void;
+  onDelete?: () => void;
+  deleteLabel?: string;
   onContextMenu?: (x: number, y: number) => void;
 }
 
@@ -453,13 +488,22 @@ function ProjectHeaderBase({
   collapsedUrgency,
   workspaceCount,
   muted = false,
+  compact = false,
   g,
   p,
   onToggle,
   onNewWorkspace,
+  onDelete,
+  deleteLabel,
   onContextMenu,
 }: ProjectHeaderBaseProps) {
-  const [hovered, setHovered] = useState(false);
+  const [rowHovered, setRowHovered] = useState(false);
+  const [hoveredChild, setHoveredChild] = useState<string | null>(null);
+  const hovered = rowHovered || hoveredChild !== null;
+  const setChildHover = (id: string, isOver: boolean) => {
+    setHoveredChild((cur) => (isOver ? id : cur === id ? null : cur));
+  };
+  const showHoverDelete = Platform.OS === "web" && !compact && hovered && Boolean(onDelete);
   const webProps = webContextMenuProps(onContextMenu);
 
   return (
@@ -467,8 +511,8 @@ function ProjectHeaderBase({
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={`${collapsed ? "Expand" : "Collapse"} project ${title}`}
-        onHoverIn={() => setHovered(true)}
-        onHoverOut={() => setHovered(false)}
+        onHoverIn={() => setRowHovered(true)}
+        onHoverOut={() => setRowHovered(false)}
         onPress={onToggle}
         onLongPress={onContextMenu ? () => onContextMenu(24, 24) : undefined}
         style={({ pressed }) => ({
@@ -502,7 +546,7 @@ function ProjectHeaderBase({
         >
           {title}
         </Text>
-        {hostLabel ? (
+        {hostLabel && !showHoverDelete ? (
           <View
             style={{
               paddingHorizontal: 5,
@@ -527,11 +571,26 @@ function ProjectHeaderBase({
             </Text>
           </View>
         ) : null}
+        {showHoverDelete && onDelete ? (
+          <ActionIconButton
+            icon="Trash2"
+            label={deleteLabel ?? `Delete project ${title}`}
+            onPress={() => {
+              setHoveredChild(null);
+              onDelete();
+            }}
+            onHoverChange={(h) => setChildHover("delete", h)}
+            p={p}
+            size={13}
+            danger
+          />
+        ) : null}
         {onNewWorkspace ? (
           <ActionIconButton
             icon="Plus"
             label={`New workspace in ${title}`}
             onPress={onNewWorkspace}
+            onHoverChange={(h) => setChildHover("plus", h)}
             p={p}
             size={14}
           />
@@ -548,10 +607,12 @@ export const ProjectHeaderRow = memo(function ProjectHeaderRow({
   collapsedUrgency,
   workspaceCount,
   muted = false,
+  compact = false,
   g,
   p,
   onToggle,
   onNewWorkspace,
+  onDelete,
   onContextMenu,
 }: {
   projectRef: ProjectRef;
@@ -560,10 +621,12 @@ export const ProjectHeaderRow = memo(function ProjectHeaderRow({
   collapsedUrgency: RowUrgency;
   workspaceCount: number;
   muted?: boolean;
+  compact?: boolean;
   g: SidebarGeometry;
   p: SidebarPalette;
   onToggle(): void;
   onNewWorkspace?: () => void;
+  onDelete?: (projectTitle: string) => void;
   onContextMenu?: (x: number, y: number, projectTitle: string, rootPath: string) => void;
 }) {
   const project = useProject(projectRef);
@@ -582,10 +645,12 @@ export const ProjectHeaderRow = memo(function ProjectHeaderRow({
       collapsedUrgency={collapsedUrgency}
       workspaceCount={workspaceCount}
       muted={muted}
+      compact={compact}
       g={g}
       p={p}
       onToggle={onToggle}
       onNewWorkspace={onNewWorkspace}
+      onDelete={onDelete ? () => onDelete(project.displayName) : undefined}
       onContextMenu={
         onContextMenu ? (x, y) => onContextMenu(x, y, project.displayName, project.rootPath) : undefined
       }
@@ -600,9 +665,11 @@ export const SectionHeaderRow = memo(function SectionHeaderRow({
   collapsedUrgency,
   count,
   muted = false,
+  compact = false,
   g,
   p,
   onToggle,
+  onDelete,
   onContextMenu,
 }: {
   title: string;
@@ -611,9 +678,11 @@ export const SectionHeaderRow = memo(function SectionHeaderRow({
   collapsedUrgency: RowUrgency;
   count: number;
   muted?: boolean;
+  compact?: boolean;
   g: SidebarGeometry;
   p: SidebarPalette;
   onToggle(): void;
+  onDelete?: () => void;
   onContextMenu?: (x: number, y: number) => void;
 }) {
   return (
@@ -629,9 +698,11 @@ export const SectionHeaderRow = memo(function SectionHeaderRow({
       collapsedUrgency={collapsedUrgency}
       workspaceCount={count}
       muted={muted}
+      compact={compact}
       g={g}
       p={p}
       onToggle={onToggle}
+      onDelete={onDelete}
       onContextMenu={onContextMenu}
     />
   );
@@ -641,16 +712,22 @@ export const ArchivedProjectHeaderRow = memo(function ArchivedProjectHeaderRow({
   title,
   collapsed,
   workspaceCount,
+  compact = false,
   g,
   p,
   onToggle,
+  onDelete,
+  onContextMenu,
 }: {
   title: string;
   collapsed: boolean;
   workspaceCount: number;
+  compact?: boolean;
   g: SidebarGeometry;
   p: SidebarPalette;
   onToggle(): void;
+  onDelete?: () => void;
+  onContextMenu?: (x: number, y: number) => void;
 }) {
   return (
     <ProjectHeaderBase
@@ -661,9 +738,13 @@ export const ArchivedProjectHeaderRow = memo(function ArchivedProjectHeaderRow({
       collapsedUrgency="none"
       workspaceCount={workspaceCount}
       muted
+      compact={compact}
       g={g}
       p={p}
       onToggle={onToggle}
+      onDelete={onDelete}
+      deleteLabel={`Delete archived items in ${title}`}
+      onContextMenu={onContextMenu}
     />
   );
 });
@@ -685,6 +766,7 @@ export const WorkspaceGroupRow = memo(function WorkspaceGroupRow({
   onRename,
   onCopyPath,
   onArchive,
+  onDelete,
   onContextMenu,
 }: {
   workspaceRef: WorkspaceRef;
@@ -703,6 +785,7 @@ export const WorkspaceGroupRow = memo(function WorkspaceGroupRow({
   onRename(info: { title: string; name: string }): void;
   onCopyPath(directory: string): void;
   onArchive(title: string): void;
+  onDelete(title: string): void;
   onContextMenu(
     x: number,
     y: number,
@@ -884,9 +967,14 @@ export const WorkspaceGroupRow = memo(function WorkspaceGroupRow({
               setHoveredChild(null);
               onArchive(title);
             }}
+            onDelete={() => {
+              setHoveredChild(null);
+              onDelete(title);
+            }}
             archiveIcon="Archive"
             archiveLabel={`Archive workspace ${title}`}
-            archiveDanger
+            archiveDanger={false}
+            deleteLabel={`Delete workspace ${title}`}
             onButtonHoverChange={setChildHover}
             p={p}
           />
@@ -940,6 +1028,7 @@ export const SessionRow = memo(function SessionRow({
   onRename,
   onCopyId,
   onArchive,
+  onDelete,
   onContextMenu,
 }: {
   agentRef: AgentRef;
@@ -955,6 +1044,7 @@ export const SessionRow = memo(function SessionRow({
   onRename(currentTitle: string): void;
   onCopyId(id: string): void;
   onArchive(info: { title: string; running: boolean }): void;
+  onDelete(info: { title: string; running: boolean }): void;
   onContextMenu(
     x: number,
     y: number,
@@ -981,7 +1071,7 @@ export const SessionRow = memo(function SessionRow({
   let urgency: RowUrgency = "idle";
   if (agent.attentionReason === "permission") {
     urgency = "permission";
-  } else if (agent.status === "error" || agent.attentionReason === "error") {
+  } else if (agent.status === "error" || (agent.requiresAttention && agent.attentionReason === "error")) {
     urgency = "error";
   } else if (isRunning) {
     urgency = "running";
@@ -1081,6 +1171,10 @@ export const SessionRow = memo(function SessionRow({
               onRename={() => onRename(title)}
               onCopyId={() => onCopyId(agent.id)}
               onArchive={() => onArchive({ title, running: isRunning })}
+              onDelete={() => {
+                setHoveredChild(null);
+                onDelete({ title, running: isRunning });
+              }}
               onButtonHoverChange={setChildHover}
               p={p}
             />
@@ -1247,10 +1341,9 @@ export const TerminalRow = memo(function TerminalRow({
               itemLabel={title}
               onRename={() => onRename(title)}
               onCopyId={() => onCopyId(terminalRef.id)}
-              onArchive={onClose}
+              onDelete={onClose}
               onButtonHoverChange={setChildHover}
-              archiveLabel={`Close ${title}`}
-              archiveIcon="Trash2"
+              deleteLabel={`Close ${title}`}
               p={p}
             />
           ) : null}
@@ -1275,7 +1368,6 @@ interface ArchivedWorkspaceDisplayInfo {
   readonly title: string;
   readonly rawName: string;
   readonly directory: string;
-  readonly pinned: boolean;
 }
 
 function ArchivedWorkspaceRowContent({
@@ -1283,7 +1375,6 @@ function ArchivedWorkspaceRowContent({
   rawName,
   directory,
   branch,
-  isPinned,
   isWorkspaceArchived,
   collapsed,
   childCount,
@@ -1292,17 +1383,16 @@ function ArchivedWorkspaceRowContent({
   g,
   p,
   onPress,
-  onTogglePin,
   onRename,
   onCopyPath,
   onUnarchive,
+  onDelete,
   onContextMenu,
 }: {
   name: string;
   rawName: string;
   directory: string;
   branch: string | null;
-  isPinned: boolean;
   isWorkspaceArchived: boolean;
   collapsed: boolean;
   childCount: number;
@@ -1311,10 +1401,10 @@ function ArchivedWorkspaceRowContent({
   g: SidebarGeometry;
   p: SidebarPalette;
   onPress(): void;
-  onTogglePin?: (pinned: boolean) => void;
   onRename(info: { title: string; rawName: string }): void;
   onCopyPath(directory: string): void;
   onUnarchive(displayName: string): void;
+  onDelete(displayName: string): void;
   onContextMenu(x: number, y: number, info: ArchivedWorkspaceDisplayInfo): void;
 }) {
   const [rowHovered, setRowHovered] = useState(false);
@@ -1325,7 +1415,7 @@ function ArchivedWorkspaceRowContent({
   };
 
   const handleContextMenu = (x: number, y: number) =>
-    onContextMenu(x, y, { title: name, rawName, directory, pinned: isPinned });
+    onContextMenu(x, y, { title: name, rawName, directory });
   const webProps = webContextMenuProps(handleContextMenu);
   const paddingLeft = g.railBaseX + g.indentStep - 14;
   const isEmpty = childCount === 0;
@@ -1333,6 +1423,9 @@ function ArchivedWorkspaceRowContent({
   const unarchiveLabel = isWorkspaceArchived
     ? `Unarchive workspace ${name}`
     : `Unarchive all sessions in ${name}`;
+  const deleteLabel = isWorkspaceArchived
+    ? `Delete archived workspace ${name}`
+    : `Delete archived sessions in ${name}`;
 
   return (
     <View style={{ position: "relative", paddingHorizontal: 6 }} {...webProps}>
@@ -1414,24 +1507,20 @@ function ArchivedWorkspaceRowContent({
         {showHoverBar ? (
           <WorkspaceHoverButtons
             itemLabel={name}
-            isPinned={isPinned}
-            onTogglePin={
-              onTogglePin
-                ? () => {
-                    setHoveredChild(null);
-                    onTogglePin(isPinned);
-                  }
-                : undefined
-            }
             onRename={() => onRename({ title: name, rawName })}
             onCopyPath={directory ? () => onCopyPath(directory) : undefined}
             onArchiveOrRestore={() => {
               setHoveredChild(null);
               onUnarchive(name);
             }}
+            onDelete={() => {
+              setHoveredChild(null);
+              onDelete(name);
+            }}
             archiveIcon="ArchiveRestore"
             archiveLabel={unarchiveLabel}
             archiveDanger={false}
+            deleteLabel={deleteLabel}
             onButtonHoverChange={setChildHover}
             p={p}
           />
@@ -1470,10 +1559,10 @@ function ActiveLabelArchivedWorkspaceRow({
   g,
   p,
   onPress,
-  onTogglePin,
   onRename,
   onCopyPath,
   onUnarchive,
+  onDelete,
   onContextMenu,
 }: {
   activeWorkspaceRef: WorkspaceRef;
@@ -1488,10 +1577,10 @@ function ActiveLabelArchivedWorkspaceRow({
   g: SidebarGeometry;
   p: SidebarPalette;
   onPress(): void;
-  onTogglePin(pinned: boolean): void;
   onRename(info: { title: string; rawName: string }): void;
   onCopyPath(directory: string): void;
   onUnarchive(displayName: string): void;
+  onDelete(displayName: string): void;
   onContextMenu(x: number, y: number, info: ArchivedWorkspaceDisplayInfo): void;
 }) {
   const live = useWorkspace(activeWorkspaceRef);
@@ -1499,7 +1588,6 @@ function ActiveLabelArchivedWorkspaceRow({
   const rawName = live?.name ?? fallbackRawName;
   const directory = live?.directory ?? fallbackDirectory;
   const branch = live?.branch ?? fallbackBranch;
-  const isPinned = live ? live.pinnedAt !== null : false;
 
   return (
     <ArchivedWorkspaceRowContent
@@ -1507,7 +1595,6 @@ function ActiveLabelArchivedWorkspaceRow({
       rawName={rawName}
       directory={directory}
       branch={branch}
-      isPinned={isPinned}
       isWorkspaceArchived={false}
       collapsed={collapsed}
       childCount={childCount}
@@ -1516,10 +1603,10 @@ function ActiveLabelArchivedWorkspaceRow({
       g={g}
       p={p}
       onPress={onPress}
-      onTogglePin={onTogglePin}
       onRename={onRename}
       onCopyPath={onCopyPath}
       onUnarchive={onUnarchive}
+      onDelete={onDelete}
       onContextMenu={onContextMenu}
     />
   );
@@ -1539,10 +1626,10 @@ export const ArchivedWorkspaceRow = memo(function ArchivedWorkspaceRow({
   g,
   p,
   onPress,
-  onTogglePin,
   onRename,
   onCopyPath,
   onUnarchive,
+  onDelete,
   onContextMenu,
 }: {
   activeWorkspaceRef: WorkspaceRef | null;
@@ -1558,13 +1645,13 @@ export const ArchivedWorkspaceRow = memo(function ArchivedWorkspaceRow({
   g: SidebarGeometry;
   p: SidebarPalette;
   onPress(): void;
-  onTogglePin?: (pinned: boolean) => void;
   onRename(info: { title: string; rawName: string }): void;
   onCopyPath(directory: string): void;
   onUnarchive(displayName: string): void;
+  onDelete(displayName: string): void;
   onContextMenu(x: number, y: number, info: ArchivedWorkspaceDisplayInfo): void;
 }) {
-  if (activeWorkspaceRef && !isWorkspaceArchived && onTogglePin) {
+  if (activeWorkspaceRef && !isWorkspaceArchived) {
     return (
       <ActiveLabelArchivedWorkspaceRow
         activeWorkspaceRef={activeWorkspaceRef}
@@ -1579,10 +1666,10 @@ export const ArchivedWorkspaceRow = memo(function ArchivedWorkspaceRow({
         g={g}
         p={p}
         onPress={onPress}
-        onTogglePin={onTogglePin}
         onRename={onRename}
         onCopyPath={onCopyPath}
         onUnarchive={onUnarchive}
+        onDelete={onDelete}
         onContextMenu={onContextMenu}
       />
     );
@@ -1594,7 +1681,6 @@ export const ArchivedWorkspaceRow = memo(function ArchivedWorkspaceRow({
       rawName={rawName}
       directory={directory}
       branch={branch}
-      isPinned={false}
       isWorkspaceArchived={isWorkspaceArchived}
       collapsed={collapsed}
       childCount={childCount}
@@ -1606,6 +1692,7 @@ export const ArchivedWorkspaceRow = memo(function ArchivedWorkspaceRow({
       onRename={onRename}
       onCopyPath={onCopyPath}
       onUnarchive={onUnarchive}
+      onDelete={onDelete}
       onContextMenu={onContextMenu}
     />
   );
@@ -1624,6 +1711,7 @@ export const ArchivedSessionRow = memo(function ArchivedSessionRow({
   onRename,
   onCopyId,
   onUnarchive,
+  onDelete,
   onContextMenu,
 }: {
   hostId: string;
@@ -1638,6 +1726,7 @@ export const ArchivedSessionRow = memo(function ArchivedSessionRow({
   onRename(): void;
   onCopyId(): void;
   onUnarchive(): void;
+  onDelete(): void;
   onContextMenu(x: number, y: number): void;
 }) {
   const [rowHovered, setRowHovered] = useState(false);
@@ -1729,10 +1818,15 @@ export const ArchivedSessionRow = memo(function ArchivedSessionRow({
               setHoveredChild(null);
               onUnarchive();
             }}
+            onDelete={() => {
+              setHoveredChild(null);
+              onDelete();
+            }}
             onButtonHoverChange={setChildHover}
             archiveLabel={`Unarchive ${title}`}
             archiveIcon="ArchiveRestore"
             archiveDanger={false}
+            deleteLabel={`Delete archived session ${title}`}
             p={p}
           />
         ) : null}

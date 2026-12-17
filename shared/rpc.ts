@@ -40,6 +40,7 @@ export const listArchivedRpc = defineRpc({
   output: z.object({
     hostId: z.string().nullable(),
     workspaces: z.array(archivedWorkspaceSchema),
+    activeAgentLastPromptAt: z.record(z.string(), z.string()),
   }),
 });
 
@@ -104,6 +105,48 @@ export const unarchiveWorkspaceSessionsRpc = defineRpc({
     ok: z.literal(true),
     unarchivedCount: z.number(),
     failedCount: z.number(),
+  }),
+});
+
+export const deleteAgentRpc = defineRpc({
+  name: "sidebarly.agent.delete",
+  input: z.object({
+    hostId: z.string(),
+    agentId: z.string(),
+  }),
+  output: z.object({ ok: z.literal(true) }),
+});
+
+export const deleteWorkspaceRpc = defineRpc({
+  name: "sidebarly.workspace.delete",
+  input: z.object({
+    hostId: z.string(),
+    workspaceId: z.string(),
+    mode: z.enum(["active", "archived-workspace", "archived-label"]),
+  }),
+  output: z.object({
+    ok: z.literal(true),
+    deletedAgentCount: z.number(),
+  }),
+});
+
+export const deleteProjectRpc = defineRpc({
+  name: "sidebarly.project.delete",
+  input: z.object({
+    hostId: z.string(),
+    projectId: z.string(),
+    mode: z.enum(["active", "archived"]),
+    workspaces: z.array(
+      z.object({
+        workspaceId: z.string(),
+        isWorkspaceArchived: z.boolean(),
+      }),
+    ),
+  }),
+  output: z.object({
+    ok: z.literal(true),
+    deletedAgentCount: z.number(),
+    deletedWorkspaceCount: z.number(),
   }),
 });
 

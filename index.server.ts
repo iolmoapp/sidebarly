@@ -1,6 +1,9 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   archivedChangedSub,
+  deleteAgentRpc,
+  deleteProjectRpc,
+  deleteWorkspaceRpc,
   listArchivedRpc,
   renameAgentRpc,
   renameTerminalRpc,
@@ -38,6 +41,9 @@ export default function contribute(server: PluginServerContext) {
   server.handle(restoreWorkspaceRpc, handlers.handleRestoreWorkspace);
   server.handle(unarchiveAgentRpc, handlers.handleUnarchiveAgent);
   server.handle(unarchiveWorkspaceSessionsRpc, handlers.handleUnarchiveWorkspaceSessions);
+  server.handle(deleteAgentRpc, handlers.handleDeleteAgent);
+  server.handle(deleteWorkspaceRpc, handlers.handleDeleteWorkspace);
+  server.handle(deleteProjectRpc, handlers.handleDeleteProject);
   server.handle(searchContentRpc, handlers.handleSearchContent);
 
   server.handle(archivedChangedSub, async (_input, { push, signal }) => {

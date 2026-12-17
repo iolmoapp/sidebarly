@@ -125,7 +125,6 @@ export function QuickControlsPopover({
   anchor,
   compact,
   settings,
-  allExpanded,
   p,
   onClose,
   onChangeSearchScope,
@@ -133,14 +132,12 @@ export function QuickControlsPopover({
   onChangeProjectSort,
   onChangeWorkspaceSort,
   onChangeSessionSort,
-  onToggleAllProjects,
   onOpenFullSettings,
 }: {
   open: boolean;
   anchor: QuickControlsAnchor;
   compact: boolean;
   settings: SidebarlySettings;
-  allExpanded: boolean;
   p: SidebarPalette;
   onClose(): void;
   onChangeSearchScope(scope: SearchScope): void;
@@ -148,7 +145,6 @@ export function QuickControlsPopover({
   onChangeProjectSort(mode: SortMode): void;
   onChangeWorkspaceSort(mode: SortMode): void;
   onChangeSessionSort(mode: SortMode): void;
-  onToggleAllProjects(): void;
   onOpenFullSettings(): void;
 }) {
   useEffect(() => {
@@ -193,16 +189,6 @@ export function QuickControlsPopover({
           onPress={() => onChangeProjectSort(opt.value)}
         />
       ))}
-      <OptionRow
-        label={allExpanded ? "Collapse all" : "Expand all"}
-        icon={allExpanded ? "ChevronsDownUp" : "ChevronsUpDown"}
-        compact={compact}
-        p={p}
-        onPress={() => {
-          onToggleAllProjects();
-          onClose();
-        }}
-      />
 
       <Divider p={p} />
 
