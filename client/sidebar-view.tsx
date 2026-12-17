@@ -11,7 +11,9 @@ import {
   useSubscription,
   useWorkspaces,
   type AgentRef,
+  type PluginLayoutTab,
   type PluginSidebarViewProps,
+  type PluginWorkspaceLayoutState,
   type ProjectRef,
   type TerminalRef,
   type WorkspaceRef,
@@ -152,6 +154,27 @@ interface ArchivedProjectGroup {
   readonly workspaces: readonly (ArchivedWorkspaceItem & {
     readonly visibleSessions: readonly ArchivedSessionTreeEntry[];
   })[];
+}
+
+function getRealMainPaneTabs(state: PluginWorkspaceLayoutState): PluginLayoutTab[] {
+  const mainTabIds = new Set<string>();
+  let hasMainPane = false;
+  for (const pane of state.panes) {
+    if (pane.kind !== "main") continue;
+    hasMainPane = true;
+    for (const tabId of pane.tabIds) mainTabIds.add(tabId);
+  }
+  const mainTabs = hasMainPane
+    ? state.tabs.filter((tab) => mainTabIds.has(tab.id))
+    : state.tabs.filter((tab) => tab.paneId === null && tab.locations.includes("workspace"));
+  // Ignore Paseo's automatic empty-pane placeholder tab.
+  return mainTabs.filter((tab) => tab.panelId !== "paseo/new_tab");
+}
+
+function hasOtherOrDraftMainTab(state: PluginWorkspaceLayoutState): boolean {
+  return getRealMainPaneTabs(state).some(
+    (tab) => tab.panelId !== "paseo/agent" && tab.panelId !== "paseo/terminal",
+  );
 }
 
 function toggleKeyInList(list: readonly string[], key: string): string[] {
@@ -591,7 +614,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
   );
 
   // Protect active workspaces that currently hold open non-agent/non-terminal tabs (Browser, Preview, plugins)
-  // or an unsaved draft agent composer tab so empty-workspace auto-delete never drops them.
+  // or an unsaved draft composer tab inside a main pane (ignoring Paseo's built-in Explorer pane tabs).
   const getProtectedWorkspaceIds = useCallback((): string[] => {
     const wsIds = new Set<string>(activeWorkspaceRefById.keys());
     if (active.workspace?.id) wsIds.add(active.workspace.id);
@@ -601,12 +624,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     for (const wsId of wsIds) {
       try {
         const state = workspaceLayout(wsId).get();
-        const hasOtherOrDraftTab = state.tabs.some(
-          (tab) =>
-            (tab.panelId !== "paseo/agent" && tab.panelId !== "paseo/terminal") ||
-            (tab.panelId === "paseo/agent" && !tab.params.agentId),
-        );
-        if (hasOtherOrDraftTab) protectedIds.push(wsId);
+        if (hasOtherOrDraftMainTab(state)) protectedIds.push(wsId);
       } catch {
         protectedIds.push(wsId);
       }
@@ -1209,11 +1227,18 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
       });
     };
 
+    const archivedProjectIds = new Set<string>();
+    for (const w of archivedQuery.data?.workspaces ?? []) {
+      if (w.projectId) archivedProjectIds.add(w.projectId);
+    }
+
     const seen = new Set<string>();
     for (const ref of allProjectRefs) {
       if (hiddenSet.has(ref.key)) continue;
       const wsList = workspacesByProjectMap.get(ref.key) ?? [];
-      if (wsList.length === 0 && !settings.showEmptyProjects) continue;
+      if (wsList.length === 0 && (!settings.showEmptyProjects || archivedProjectIds.has(ref.id))) {
+        continue;
+      }
       seen.add(ref.key);
       pushProject(ref.key, ref, wsList);
     }
@@ -1269,6 +1294,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     settings.hiddenProjects,
     settings.showEmptyProjects,
     settings.projectSort,
+    archivedQuery.data,
   ]);
 
   // Build Archived tree using the EXACT same 3-level hierarchy & ordering rules!
@@ -1649,10 +1675,10 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
           workspaceId,
           protectedWorkspaceIds: getProtectedWorkspaceIdsRef.current(),
         });
-        if (res.deletedWorkspace && wsKey) {
+        if ((res.deletedWorkspace || res.archivedWorkspace) && wsKey) {
           clearDeletedWorkspacePinsRef.current([wsKey]);
         }
-        if (res.deletedWorkspace || res.deletedProject) {
+        if (res.deletedWorkspace || res.archivedWorkspace || res.deletedProject) {
           invalidateArchived();
         }
       } catch {
@@ -1664,7 +1690,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     [pruneEmptyWorkspace, invalidateArchived],
   );
 
-  // Auto-prune active workspace when the user closes its last open tab (Browser, Preview, Terminal, Draft, plugin panel).
+  // Enforce Rules 1 & 2 when the user closes the last main-pane tab (Browser, Preview, Terminal, Draft, plugin panel).
   const activeWsRefForPrune = active.workspace;
   useEffect(() => {
     if (!workspaceLayout || !activeWsRefForPrune || layout.compact) return;
@@ -1679,37 +1705,47 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
       return;
     }
 
-    let prevTabCount = 0;
+    let prevMainCount = 0;
+    let prevHasOther = false;
     try {
-      prevTabCount = handle.get().tabs.length;
+      const init = handle.get();
+      prevMainCount = getRealMainPaneTabs(init).length;
+      prevHasOther = hasOtherOrDraftMainTab(init);
     } catch {
-      prevTabCount = 0;
+      prevMainCount = 0;
+      prevHasOther = false;
     }
 
     let timer: ReturnType<typeof setTimeout> | null = null;
     const unsubscribe = handle.subscribe(() => {
-      let nextCount = 0;
+      let nextMainCount = 0;
+      let nextHasOther = false;
       try {
-        nextCount = handle.get().tabs.length;
+        const next = handle.get();
+        nextMainCount = getRealMainPaneTabs(next).length;
+        nextHasOther = hasOtherOrDraftMainTab(next);
       } catch {
         return;
       }
-      if (nextCount > 0 && timer !== null) {
+      const emptiedMain = nextMainCount === 0 && prevMainCount > 0;
+      const closedLastOther = !nextHasOther && prevHasOther;
+      if (nextHasOther && timer !== null) {
         clearTimeout(timer);
         timer = null;
-      } else if (nextCount === 0 && prevTabCount > 0) {
+      } else if (emptiedMain || closedLastOther) {
         if (timer !== null) clearTimeout(timer);
         timer = setTimeout(() => {
           timer = null;
           try {
-            if (handle.get().tabs.length > 0) return;
+            if (hasOtherOrDraftMainTab(handle.get())) return;
           } catch {
             return;
           }
           void requestPruneIfEmpty(hostId, wsId, wsKey);
         }, 250);
       }
-      prevTabCount = nextCount;
+      prevMainCount = nextMainCount;
+      prevHasOther = nextHasOther;
     });
 
     return () => {
@@ -1760,12 +1796,16 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
       try {
         await paseo.agents.ref(agentRef).archive();
         unpinManualTab(wsKey, tabItemKeyForAgent(agentRef.id));
+        const wsRef = activeWorkspaceRefByKey.get(wsKey);
+        if (wsRef) {
+          await requestPruneIfEmpty(agentRef.hostId, wsRef.id, wsKey);
+        }
         invalidateArchived();
       } catch (err) {
         toast.error(err instanceof Error ? err.message : "Could not archive session");
       }
     },
-    [paseo, toast, unpinManualTab, invalidateArchived],
+    [paseo, toast, unpinManualTab, activeWorkspaceRefByKey, requestPruneIfEmpty, invalidateArchived],
   );
 
   const promptRenameSession = useCallback(
@@ -1996,7 +2036,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
               workspaceId: wsId,
               protectedWorkspaceIds: getProtectedWorkspaceIdsRef.current(),
             });
-            if (res.deletedWorkspace) {
+            if (res.deletedWorkspace || res.archivedWorkspace) {
               clearDeletedWorkspacePins([wsKey]);
             } else {
               unpinManualTab(wsKey, tabItemKeyForAgent(agentRef.id));
@@ -2007,7 +2047,9 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
                 ? `Deleted ${info.title} and empty project`
                 : res.deletedWorkspace
                   ? `Deleted ${info.title} and empty workspace`
-                  : `Deleted ${info.title}`,
+                  : res.archivedWorkspace
+                    ? `Deleted ${info.title} · workspace moved to Archived`
+                    : `Deleted ${info.title}`,
             );
           } catch (err) {
             toast.error(err instanceof Error ? err.message : "Could not delete session");

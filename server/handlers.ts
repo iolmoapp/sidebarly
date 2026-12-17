@@ -113,6 +113,7 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
   let hasCompletedInitialProjectSweep = false;
   const knownProjectIds = new Set<string>();
   const newlySeenProjectAt = new Map<string, number>();
+  const recentlyRestoredWsAt = new Map<string, number>();
 
   async function verifyOwnHost(hostId: string): Promise<void> {
     const ownHostId = await pool.call(async (daemon) => {
@@ -228,8 +229,13 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
 
   async function collectActiveWorkspaceProjectMap(
     daemon: LocalDaemonClient,
-  ): Promise<{ byId: Map<string, string>; complete: boolean }> {
+  ): Promise<{
+    byId: Map<string, string>;
+    backgroundProjectIds: Set<string>;
+    complete: boolean;
+  }> {
     const byId = new Map<string, string>();
+    const backgroundProjectIds = new Set<string>();
     let complete = true;
     let cursor: string | undefined;
     for (let page = 0; page < MAX_ACTIVE_WORKSPACE_PAGES; page += 1) {
@@ -241,12 +247,18 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
         break;
       }
       if (res.entries.length === 0) break;
-      for (const ws of res.entries) byId.set(ws.id, ws.projectId);
+      for (const ws of res.entries) {
+        if (ws.background) {
+          if (ws.projectId) backgroundProjectIds.add(ws.projectId);
+          continue;
+        }
+        byId.set(ws.id, ws.projectId);
+      }
       if (!res.pageInfo?.hasMore || !res.pageInfo.nextCursor) break;
       if (page === MAX_ACTIVE_WORKSPACE_PAGES - 1) complete = false;
       cursor = res.pageInfo.nextCursor;
     }
-    return { byId, complete };
+    return { byId, backgroundProjectIds, complete };
   }
 
   async function collectActiveWorkspaceIds(daemon: LocalDaemonClient): Promise<Set<string>> {
@@ -291,9 +303,12 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
       return false;
     }
 
-    const { byId: activeWsMap, complete: activeWsComplete } =
-      await collectActiveWorkspaceProjectMap(daemon);
-    if (!activeWsComplete) return false;
+    const {
+      byId: activeWsMap,
+      backgroundProjectIds,
+      complete: activeWsComplete,
+    } = await collectActiveWorkspaceProjectMap(daemon);
+    if (!activeWsComplete || backgroundProjectIds.has(projectId)) return false;
     for (const wsProjId of activeWsMap.values()) {
       if (wsProjId === projectId) return false;
     }
@@ -361,23 +376,27 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
     return removed;
   }
 
-  /** Auto-deletes an active workspace (and its parent project if empty) when it has 0 tabs and no archived counterpart. */
+  /**
+   * Enforces the two workspace/project rules when an active workspace loses a tab:
+   * 1. 0 active tabs & 0 archived tabs -> permanently delete workspace (and empty project).
+   * 2. 0 active tabs & >=1 archived tabs -> archive workspace (disappears from Active, remains in Archived).
+   */
   async function pruneActiveWorkspaceIfEmpty(
     daemon: LocalDaemonClient,
     workspaceId: string,
     protectedWorkspaceIds?: readonly string[],
-  ): Promise<{ deletedWorkspace: boolean; deletedProject: boolean }> {
+  ): Promise<{ deletedWorkspace: boolean; archivedWorkspace: boolean; deletedProject: boolean }> {
     if (!workspaceId || workspaceId.startsWith("cwd:")) {
-      return { deletedWorkspace: false, deletedProject: false };
+      return { deletedWorkspace: false, archivedWorkspace: false, deletedProject: false };
     }
     if (!Array.isArray(protectedWorkspaceIds) || protectedWorkspaceIds.includes(workspaceId)) {
-      return { deletedWorkspace: false, deletedProject: false };
+      return { deletedWorkspace: false, archivedWorkspace: false, deletedProject: false };
     }
 
     const { byId: activeWsMap } = await collectActiveWorkspaceProjectMap(daemon);
     const projectId = activeWsMap.get(workspaceId);
     if (projectId === undefined) {
-      return { deletedWorkspace: false, deletedProject: false };
+      return { deletedWorkspace: false, archivedWorkspace: false, deletedProject: false };
     }
 
     const [hasActiveAgents, hasArchivedAgents, listedTerms] = await Promise.all([
@@ -386,14 +405,22 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
       daemon.listTerminals(undefined, undefined, { workspaceId }).catch(() => null),
     ]);
 
-    if (hasActiveAgents || hasArchivedAgents || !listedTerms || listedTerms.terminals.length > 0) {
-      return { deletedWorkspace: false, deletedProject: false };
+    if (hasActiveAgents || !listedTerms || listedTerms.terminals.length > 0) {
+      return { deletedWorkspace: false, archivedWorkspace: false, deletedProject: false };
     }
 
+    recentlyRestoredWsAt.delete(workspaceId);
     await daemon.archiveWorkspace(workspaceId, undefined, { force: true });
+
+    if (hasArchivedAgents) {
+      // Rule 2: no active tabs, has archived tabs -> disappears from Active, stays in Archived.
+      return { deletedWorkspace: false, archivedWorkspace: true, deletedProject: false };
+    }
+
+    // Rule 1: no active tabs and no archived tabs -> deleted (tombstone workspace + prune empty project).
     await recordDeletedWorkspaceIds([workspaceId]);
     const deletedProject = projectId ? await pruneProjectIfEmpty(daemon, projectId) : false;
-    return { deletedWorkspace: true, deletedProject };
+    return { deletedWorkspace: true, archivedWorkspace: false, deletedProject };
   }
 
   /** Restores only the workspace record while keeping previously archived sessions archived. */
@@ -451,6 +478,7 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
   ): Promise<RpcOutput<typeof restoreWorkspaceRpc>> {
     await verifyOwnHost(input.hostId);
     await pool.call((daemon) => restoreWorkspaceOnly(daemon, input.workspaceId), 30_000);
+    recentlyRestoredWsAt.set(input.workspaceId, Date.now());
     notifyArchivedChanged();
     return { ok: true };
   }
@@ -504,6 +532,7 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
   ): Promise<RpcOutput<typeof deleteAgentRpc>> {
     await verifyOwnHost(input.hostId);
     let deletedWorkspace = false;
+    let archivedWorkspace = false;
     let deletedProject = false;
 
     await pool.call(async (daemon) => {
@@ -518,7 +547,7 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
       if (workspaceId && !workspaceId.startsWith("cwd:")) {
         const { byId: activeWsMap } = await collectActiveWorkspaceProjectMap(daemon);
         if (!activeWsMap.has(workspaceId)) {
-          // Actually archived workspace left with 0 archived sessions -> tombstone workspace & prune empty project.
+          // Rule 1 for archived workspaces: 0 archived sessions left -> tombstone workspace & prune empty project.
           const hasArchived = await hasAnyWorkspaceAgent(daemon, workspaceId, true);
           if (!hasArchived) {
             let archivedProjectId = "";
@@ -549,20 +578,21 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
             }
           }
         } else {
-          // Active workspace left with 0 active tabs and no archived label counterpart -> auto-delete workspace & project.
+          // Rule 1 / Rule 2 for active workspaces.
           const pruned = await pruneActiveWorkspaceIfEmpty(
             daemon,
             workspaceId,
             input.protectedWorkspaceIds,
           );
           deletedWorkspace = pruned.deletedWorkspace;
+          archivedWorkspace = pruned.archivedWorkspace;
           deletedProject = pruned.deletedProject;
         }
       }
     }, 30_000);
 
     notifyArchivedChanged();
-    return { ok: true, deletedWorkspace, deletedProject };
+    return { ok: true, deletedWorkspace, archivedWorkspace, deletedProject };
   }
 
   async function handlePruneEmptyWorkspace(
@@ -574,7 +604,7 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
         pruneActiveWorkspaceIfEmpty(daemon, input.workspaceId, input.protectedWorkspaceIds),
       30_000,
     );
-    if (result.deletedWorkspace || result.deletedProject) {
+    if (result.deletedWorkspace || result.archivedWorkspace || result.deletedProject) {
       notifyArchivedChanged();
     }
     return { ok: true, ...result };
@@ -808,6 +838,7 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
         }
       >();
 
+      const backgroundProjectIds = new Set<string>();
       let activeWorkspacesComplete = true;
       let wsCursor: string | undefined;
       for (let page = 0; page < MAX_ACTIVE_WORKSPACE_PAGES; page += 1) {
@@ -822,6 +853,10 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
         }
         if (res.entries.length === 0) break;
         for (const ws of res.entries) {
+          if (ws.background) {
+            if (ws.projectId) backgroundProjectIds.add(ws.projectId);
+            continue;
+          }
           const projMeta = projectMetaById.get(ws.projectId);
           activeWorkspaceById.set(ws.id, {
             workspaceId: ws.id,
@@ -1031,10 +1066,9 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
         });
       }
 
-      // 5. Auto-delete (retroactively & live):
-      // - empty archived workspaces (0 archived sessions),
-      // - empty active workspaces (0 active sessions, 0 terminals, 0 other open tabs, and no archived label counterpart),
-      // - empty projects (0 remaining active workspaces and 0 remaining archived workspaces/sessions).
+      // 5. Enforce the 2 workspace/project rules (live & retroactive):
+      // Rule 1: 0 active tabs & 0 archived tabs -> delete workspace / project.
+      // Rule 2: 0 active tabs & >=1 archived tabs -> active workspace/project disappears from Active, remains in Archived.
       if (activeWorkspacesComplete && archivedAgentsComplete) {
         const emptyArchivedWsIds: string[] = [];
         for (const [wsId, ws] of workspacesMap) {
@@ -1062,7 +1096,7 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
 
         if (canPruneActive) {
           const protectedSet = new Set(input.protectedWorkspaceIds);
-          const prunedActiveWsIds: string[] = [];
+          const deletedActiveWsIds: string[] = [];
           for (const [wsId, activeWs] of [...activeWorkspaceById.entries()]) {
             if (wsId.startsWith("cwd:")) continue;
             if (protectedSet.has(wsId)) continue;
@@ -1073,29 +1107,46 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
             ) {
               continue;
             }
-            // Keep active workspaces that have an archived label counterpart (archived sessions belonging to them).
-            if (archivedSessionsByWs.has(wsId)) continue;
-            if (activeWs.createdAt) {
+            if (!archivedSessionsByWs.has(wsId) && activeWs.createdAt) {
               const createdMs = Date.parse(activeWs.createdAt);
               if (Number.isFinite(createdMs) && now - createdMs < ACTIVE_WORKSPACE_PRUNE_GRACE_MS) {
                 continue;
               }
             }
+            const restoredAt = recentlyRestoredWsAt.get(wsId);
+            if (restoredAt !== undefined) {
+              if (now - restoredAt < ACTIVE_WORKSPACE_PRUNE_GRACE_MS) continue;
+              recentlyRestoredWsAt.delete(wsId);
+            }
+
             const archivedOk = await daemon
               .archiveWorkspace(wsId, undefined, { force: true })
               .then(() => true)
               .catch(() => false);
-            if (archivedOk) {
-              prunedActiveWsIds.push(wsId);
-              activeWorkspaceById.delete(wsId);
+            if (!archivedOk) continue;
+
+            activeWorkspaceById.delete(wsId);
+            if (archivedSessionsByWs.has(wsId)) {
+              // Rule 2: keep in Archived (no tombstone) while removing from Active.
+              const existingArchived = workspacesMap.get(wsId);
+              if (existingArchived) {
+                workspacesMap.set(wsId, {
+                  ...existingArchived,
+                  isWorkspaceArchived: true,
+                  archivedAt: new Date(now).toISOString(),
+                });
+              }
+            } else {
+              // Rule 1: 0 active tabs & 0 archived tabs -> delete (tombstone).
+              deletedActiveWsIds.push(wsId);
             }
           }
-          if (prunedActiveWsIds.length > 0) {
-            await recordDeletedWorkspaceIds(prunedActiveWsIds);
+          if (deletedActiveWsIds.length > 0) {
+            await recordDeletedWorkspaceIds(deletedActiveWsIds);
           }
         }
 
-        const activeProjectIds = new Set<string>();
+        const activeProjectIds = new Set<string>(backgroundProjectIds);
         for (const ws of activeWorkspaceById.values()) {
           if (ws.projectId) activeProjectIds.add(ws.projectId);
         }

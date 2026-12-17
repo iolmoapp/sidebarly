@@ -122,6 +122,7 @@ export const deleteAgentRpc = defineRpc({
   output: z.object({
     ok: z.literal(true),
     deletedWorkspace: z.boolean().optional(),
+    archivedWorkspace: z.boolean().optional(),
     deletedProject: z.boolean().optional(),
   }),
 });
@@ -136,6 +137,7 @@ export const pruneEmptyWorkspaceRpc = defineRpc({
   output: z.object({
     ok: z.literal(true),
     deletedWorkspace: z.boolean(),
+    archivedWorkspace: z.boolean(),
     deletedProject: z.boolean(),
   }),
 });
