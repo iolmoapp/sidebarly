@@ -1099,7 +1099,6 @@ export const SessionRow = memo(function SessionRow({
   depth,
   isActive,
   isManualPinned,
-  dimClosedSessions,
   compact,
   g,
   p,
@@ -1115,7 +1114,6 @@ export const SessionRow = memo(function SessionRow({
   depth: number;
   isActive: boolean;
   isManualPinned: boolean;
-  dimClosedSessions: boolean;
   compact: boolean;
   g: SidebarGeometry;
   p: SidebarPalette;
@@ -1167,11 +1165,6 @@ export const SessionRow = memo(function SessionRow({
   const handleContextMenu = (x: number, y: number) =>
     onContextMenu(x, y, { title, id: agent.id, running: isRunning, pinned: isManualPinned });
   const webProps = webContextMenuProps(handleContextMenu);
-  const titleColor = isActive
-    ? p.foreground
-    : dimClosedSessions && isClosed
-      ? p.foregroundMuted
-      : p.foreground;
   const iconColor = isActive ? p.foreground : p.foregroundMuted;
   const showHoverBar = Platform.OS === "web" && !compact && hovered;
 
@@ -1237,7 +1230,7 @@ export const SessionRow = memo(function SessionRow({
           numberOfLines={1}
           style={{
             flex: 1,
-            color: titleColor,
+            color: p.foreground,
             fontSize: g.fontSize,
             fontWeight: isActive ? "600" : "400",
           }}

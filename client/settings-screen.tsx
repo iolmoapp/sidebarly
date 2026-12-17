@@ -547,17 +547,6 @@ export function SidebarlySettingsScreen({ theme, layout }: PluginSurfaceProps) {
         />
         <CardDivider p={p} />
         <ToggleRow
-          label="Dim closed sessions"
-          hint="Use muted text for sessions whose provider process is closed."
-          value={settings.dimClosedSessions}
-          disabled={!settings.showClosedSessions}
-          p={p}
-          onValueChange={(dimClosedSessions) =>
-            update((cur) => ({ ...cur, dimClosedSessions }))
-          }
-        />
-        <CardDivider p={p} />
-        <ToggleRow
           label="Show workspace scripts"
           hint="List running workspace scripts alongside open terminals."
           value={settings.showScripts}

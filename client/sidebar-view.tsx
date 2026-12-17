@@ -3176,7 +3176,6 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
                     depth={row.depth}
                     isActive={activeAgentKey === row.ref.key}
                     isManualPinned={row.canManualPin && isManualPinned}
-                    dimClosedSessions={settings.dimClosedSessions}
                     compact={layout.compact}
                     g={g}
                     p={p}
@@ -3432,7 +3431,6 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
                 depth={0}
                 isActive={activeAgentKey === entry.ref.key}
                 isManualPinned={false}
-                dimClosedSessions={settings.dimClosedSessions}
                 compact={layout.compact}
                 g={g}
                 p={p}
