@@ -1,5 +1,5 @@
-import { memo, useState, type ReactNode } from "react";
-import { Platform, Pressable, Text, View } from "react-native";
+import { memo, useEffect, useRef, useState, type ReactNode } from "react";
+import { Animated, Easing, Platform, Pressable, Text, View } from "react-native";
 import {
   useAgent,
   useProject,
@@ -63,6 +63,66 @@ export function workspaceIndicatorToUrgency(indicator: WorkspaceIndicator): RowU
   }
 }
 
+const RunningDot = memo(function RunningDot({ p }: { p: SidebarPalette }) {
+  const spin = useRef(new Animated.Value(0)).current;
+
+  useEffect(() => {
+    const loop = Animated.loop(
+      Animated.timing(spin, {
+        toValue: 1,
+        duration: 1100,
+        easing: Easing.linear,
+        useNativeDriver: Platform.OS !== "web",
+      }),
+    );
+    loop.start();
+    return () => {
+      loop.stop();
+      spin.setValue(0);
+    };
+  }, [spin]);
+
+  const rotate = spin.interpolate({
+    inputRange: [0, 1],
+    outputRange: ["0deg", "360deg"],
+  });
+
+  const ringTrack = p.isDark ? "rgba(92,170,246,0.28)" : "rgba(38,138,224,0.24)";
+
+  return (
+    <View
+      style={{
+        width: 14,
+        height: 14,
+        alignItems: "center",
+        justifyContent: "center",
+      }}
+    >
+      <Animated.View
+        pointerEvents="none"
+        style={{
+          position: "absolute",
+          width: 14,
+          height: 14,
+          borderRadius: 7,
+          borderWidth: 1.5,
+          borderColor: ringTrack,
+          borderTopColor: p.statusRunning,
+          transform: [{ rotate }],
+        }}
+      />
+      <View
+        style={{
+          width: 7,
+          height: 7,
+          borderRadius: 3.5,
+          backgroundColor: p.statusRunning,
+        }}
+      />
+    </View>
+  );
+});
+
 export function StatusDot({
   urgency,
   p,
@@ -73,27 +133,7 @@ export function StatusDot({
   if (urgency === "none") return null;
 
   if (urgency === "running" || urgency === "waiting") {
-    return (
-      <View
-        style={{
-          width: 14,
-          height: 14,
-          borderRadius: 7,
-          alignItems: "center",
-          justifyContent: "center",
-          backgroundColor: p.isDark ? "rgba(92,170,246,0.2)" : "rgba(38,138,224,0.16)",
-        }}
-      >
-        <View
-          style={{
-            width: 7,
-            height: 7,
-            borderRadius: 3.5,
-            backgroundColor: p.statusRunning,
-          }}
-        />
-      </View>
-    );
+    return <RunningDot p={p} />;
   }
 
   if (urgency === "attention") {
@@ -1707,7 +1747,6 @@ export const ArchivedSessionRow = memo(function ArchivedSessionRow({
   compact,
   g,
   p,
-  onPress,
   onRename,
   onCopyId,
   onUnarchive,
@@ -1722,7 +1761,6 @@ export const ArchivedSessionRow = memo(function ArchivedSessionRow({
   compact: boolean;
   g: SidebarGeometry;
   p: SidebarPalette;
-  onPress(): void;
   onRename(): void;
   onCopyId(): void;
   onUnarchive(): void;
@@ -1758,13 +1796,11 @@ export const ArchivedSessionRow = memo(function ArchivedSessionRow({
         />
       ) : null}
       <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={`Open archived session ${title}`}
+        accessibilityLabel={`Archived session ${title}`}
         onHoverIn={() => setRowHovered(true)}
         onHoverOut={() => setRowHovered(false)}
-        onPress={onPress}
         onLongPress={() => onContextMenu(24, 24)}
-        style={({ pressed }) => ({
+        style={{
           flexDirection: "row",
           alignItems: "center",
           minHeight: g.rowHeight,
@@ -1777,12 +1813,10 @@ export const ArchivedSessionRow = memo(function ArchivedSessionRow({
           gap: 7,
           backgroundColor: isActive
             ? p.activeFill
-            : pressed
-              ? p.pressed
-              : hovered
-                ? p.hover
-                : "transparent",
-        })}
+            : hovered
+              ? p.hover
+              : "transparent",
+        }}
       >
         <View
           style={{

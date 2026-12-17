@@ -1375,42 +1375,6 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     [archiveAgent],
   );
 
-  const openArchivedSession = useCallback(
-    (ws: ArchivedWorkspaceItem, session: ArchivedSessionItem) => {
-      const hostId = archivedHostId;
-      if (!hostId) return;
-      const syntheticRef: AgentRef = {
-        kind: "agent",
-        hostId,
-        id: session.id,
-        key: `${hostId}:${session.id}`,
-      };
-      if (!ws.isWorkspaceArchived && workspaceLayout) {
-        try {
-          const wsRef: WorkspaceRef = {
-            kind: "workspace",
-            hostId,
-            id: ws.workspaceId,
-            key: `${hostId}:${ws.workspaceId}`,
-          };
-          if (activeWorkspaceKey !== wsRef.key) {
-            navigation.openWorkspace(wsRef);
-          }
-          workspaceLayout(ws.workspaceId).open({
-            panelId: "paseo/agent",
-            params: { agentId: session.id },
-          });
-          dismiss();
-          return;
-        } catch {
-          // Fall back to navigation.openAgent below.
-        }
-      }
-      navigation.openAgent(syntheticRef);
-    },
-    [archivedHostId, workspaceLayout, activeWorkspaceKey, navigation, dismiss],
-  );
-
   const handleRestoreWorkspace = useCallback(
     async (wsId: string, name: string) => {
       if (!archivedHostId) return;
@@ -1594,9 +1558,17 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
         danger: true,
         onConfirm: async () => {
           try {
-            await deleteAgent({ hostId: archivedHostId, agentId: session.id });
+            const res = await deleteAgent({
+              hostId: archivedHostId,
+              agentId: session.id,
+              workspaceId: session.workspaceId,
+            });
             invalidateArchived();
-            toast.show(`Deleted ${title}`);
+            toast.show(
+              res.deletedWorkspace
+                ? `Deleted ${title} and empty archived workspace`
+                : `Deleted ${title}`,
+            );
           } catch (err) {
             toast.error(err instanceof Error ? err.message : "Could not delete session");
           }
@@ -2094,16 +2066,9 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
       const title = session.title?.trim() || "Untitled session";
       const items: ContextMenuItem[] = [
         {
-          id: "open-archived",
-          label: "Open session",
-          icon: "MessageSquare",
-          onPress: () => openArchivedSession(ws, session),
-        },
-        {
           id: "rename-archived",
           label: "Rename session…",
           icon: "Pencil",
-          separatorBefore: true,
           onPress: () => {
             if (archivedHostId) promptRenameSession(archivedHostId, session.id, title);
           },
@@ -2132,7 +2097,6 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
       setMenu({ title, x, y, items });
     },
     [
-      openArchivedSession,
       archivedHostId,
       promptRenameSession,
       copyWithToast,
@@ -2695,7 +2659,6 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
                                           compact={layout.compact}
                                           g={g}
                                           p={p}
-                                          onPress={() => openArchivedSession(ws, s)}
                                           onRename={() => {
                                             if (archivedHostId) {
                                               promptRenameSession(archivedHostId, s.id, title);
