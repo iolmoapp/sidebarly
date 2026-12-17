@@ -7,6 +7,7 @@ import {
   getNewTabMenuRpc,
   launchTerminalRpc,
   listArchivedRpc,
+  pruneEmptyWorkspaceRpc,
   renameAgentRpc,
   renameTerminalRpc,
   renameWorkspaceRpc,
@@ -44,6 +45,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(unarchiveAgentRpc, handlers.handleUnarchiveAgent);
   server.handle(unarchiveWorkspaceSessionsRpc, handlers.handleUnarchiveWorkspaceSessions);
   server.handle(deleteAgentRpc, handlers.handleDeleteAgent);
+  server.handle(pruneEmptyWorkspaceRpc, handlers.handlePruneEmptyWorkspace);
   server.handle(deleteWorkspaceRpc, handlers.handleDeleteWorkspace);
   server.handle(deleteProjectRpc, handlers.handleDeleteProject);
   server.handle(searchContentRpc, handlers.handleSearchContent);

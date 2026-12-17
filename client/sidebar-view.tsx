@@ -33,6 +33,7 @@ import {
   getNewTabMenuRpc,
   launchTerminalRpc,
   listArchivedRpc,
+  pruneEmptyWorkspaceRpc,
   renameAgentRpc,
   renameTerminalRpc,
   renameWorkspaceRpc,
@@ -59,7 +60,6 @@ import {
   FilterPopover,
   QuickControlsPopover,
   WorkspaceNewTabPopover,
-  type FilterStatusMode,
   type FilterTypeMode,
   type PopoverAnchor,
   type QuickControlsAnchor,
@@ -107,13 +107,20 @@ const CONTENT_SEARCH_DEBOUNCE_MS = 200;
 export const FOCUS_SEARCH_ACTION_ID = "focus-search";
 export const SETTINGS_SCREEN_ID = "settings";
 
+function compareAgentRecencyDesc(
+  a: { readonly lastActivityAt: string; readonly updatedAt: string },
+  b: { readonly lastActivityAt: string; readonly updatedAt: string },
+): number {
+  const aTime = a.lastActivityAt >= a.updatedAt ? a.lastActivityAt : a.updatedAt;
+  const bTime = b.lastActivityAt >= b.updatedAt ? b.lastActivityAt : b.updatedAt;
+  return bTime.localeCompare(aTime);
+}
+
 interface AgentMetaEntry extends SortableTabMeta {
   readonly ref: AgentRef;
   readonly workspaceKey: string;
   readonly parentAgentKey: string | null;
   readonly provider: string;
-  readonly isRunning: boolean;
-  readonly needsAttention: boolean;
 }
 
 type UnifiedRow =
@@ -252,6 +259,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
   const unarchiveAgent = useRpc(unarchiveAgentRpc);
   const unarchiveWorkspaceSessions = useRpc(unarchiveWorkspaceSessionsRpc);
   const deleteAgent = useRpc(deleteAgentRpc);
+  const pruneEmptyWorkspace = useRpc(pruneEmptyWorkspaceRpc);
   const deleteWorkspace = useRpc(deleteWorkspaceRpc);
   const deleteProject = useRpc(deleteProjectRpc);
   const searchContent = useRpc(searchContentRpc);
@@ -307,9 +315,8 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     }
   }, []);
 
-  // Search-bar filter popover (type, status, harnesses).
+  // Search-bar filter popover (type, harnesses).
   const [filterType, setFilterType] = useState<FilterTypeMode>("all");
-  const [filterStatus, setFilterStatus] = useState<FilterStatusMode>("all");
   const [filterProviders, setFilterProviders] = useState<ReadonlySet<string>>(() => new Set());
   const [filterPopoverOpen, setFilterPopoverOpen] = useState(false);
   const [filterPopoverAnchor, setFilterPopoverAnchor] = useState<PopoverAnchor>({
@@ -317,8 +324,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     bottom: 90,
   });
   const filterButtonRef = useRef<View | null>(null);
-  const hasActiveFilters =
-    filterType !== "all" || filterStatus !== "all" || filterProviders.size > 0;
+  const hasActiveFilters = filterType !== "all" || filterProviders.size > 0;
 
   const openFilterPopover = useCallback(() => {
     const node = filterButtonRef.current as
@@ -351,7 +357,6 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
 
   const clearAllFilters = useCallback(() => {
     setFilterType("all");
-    setFilterStatus("all");
     setFilterProviders(new Set());
   }, []);
 
@@ -459,9 +464,16 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     setArchivedRev(event.rev);
   });
 
+  const getProtectedWorkspaceIdsRef = useRef<() => string[]>(() => []);
+  const canPruneEmptyActive = Boolean(workspaceLayout && onlineHostIds.length > 0);
+
   const archivedQuery = useQuery({
-    queryKey: ["sidebarly", "archived", archivedRev],
-    queryFn: () => listArchived({}),
+    queryKey: ["sidebarly", "archived", archivedRev, canPruneEmptyActive],
+    queryFn: () =>
+      listArchived({
+        protectedWorkspaceIds: getProtectedWorkspaceIdsRef.current(),
+        pruneEmptyActive: canPruneEmptyActive,
+      }),
     staleTime: 15_000,
   });
 
@@ -531,64 +543,78 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     [allProjectRefs],
   );
 
-  // 2. Workspaces (grouped by project, sorted per user preference)
-  const workspaceComparator = useCallback(
+  // 2. Workspaces (grouped by project, alphabetically ordered as deterministic tie-breaker;
+  // final recent/created ordering is computed from active child tabs in `workspacesByProjectMap`).
+  const workspaceNameComparator = useCallback(
     (a: PluginWorkspaceSnapshot, b: PluginWorkspaceSnapshot) => {
-      const aPinned = a.pinnedAt !== null;
-      const bPinned = b.pinnedAt !== null;
-      if (aPinned !== bPinned) return aPinned ? -1 : 1;
-
-      if (settings.workspaceSort === "name") {
-        const aName = (a.title?.trim() || a.name).toLowerCase();
-        const bName = (b.title?.trim() || b.name).toLowerCase();
-        return aName.localeCompare(bName);
-      }
-      if (settings.workspaceSort === "created") {
-        return (a.createdAt ?? "").localeCompare(b.createdAt ?? "");
-      }
-      const aTime = a.lastPromptAt ?? a.createdAt ?? "";
-      const bTime = b.lastPromptAt ?? b.createdAt ?? "";
-      if (aTime !== bTime) return bTime.localeCompare(aTime);
-      return (a.title?.trim() || a.name).localeCompare(b.title?.trim() || b.name);
+      const aName = (a.title?.trim() || a.name).toLowerCase();
+      const bName = (b.title?.trim() || b.name).toLowerCase();
+      if (aName !== bName) return aName.localeCompare(bName);
+      return a.ref.id.localeCompare(b.ref.id);
     },
-    [settings.workspaceSort],
+    [],
   );
 
   const workspaceGroups = useWorkspaces({
     where: (ws) => !ws.background,
-    orderBy: workspaceComparator,
+    orderBy: workspaceNameComparator,
     groupBy: (ws) => ws.project?.key ?? UNGROUPED_PROJECT_KEY,
   });
 
-  const { activeWorkspaceRefById, projectKeyByWorkspaceKey } = useMemo(() => {
-    const byId = new Map<string, WorkspaceRef>();
-    const projByWs = new Map<string, string>();
-    for (const group of workspaceGroups) {
-      for (const wsRef of group.items) {
-        byId.set(wsRef.id, wsRef);
-        projByWs.set(wsRef.key, group.key);
+  const { activeWorkspaceRefById, activeWorkspaceRefByKey, projectKeyByWorkspaceKey } =
+    useMemo(() => {
+      const byId = new Map<string, WorkspaceRef>();
+      const byKey = new Map<string, WorkspaceRef>();
+      const projByWs = new Map<string, string>();
+      for (const group of workspaceGroups) {
+        for (const wsRef of group.items) {
+          byId.set(wsRef.id, wsRef);
+          byKey.set(wsRef.key, wsRef);
+          projByWs.set(wsRef.key, group.key);
+        }
       }
-    }
-    return { activeWorkspaceRefById: byId, projectKeyByWorkspaceKey: projByWs };
-  }, [workspaceGroups]);
-
-  const projectRecentGroups = useWorkspaces({
-    where: (ws) => !ws.background,
-    orderBy: (a, b) =>
-      (b.lastPromptAt ?? b.createdAt ?? "").localeCompare(a.lastPromptAt ?? a.createdAt ?? ""),
-    groupBy: (ws) => ws.project?.key ?? UNGROUPED_PROJECT_KEY,
-  });
-
-  const projectCreatedGroups = useWorkspaces({
-    where: (ws) => !ws.background,
-    orderBy: ["createdAt", "asc"],
-    groupBy: (ws) => ws.project?.key ?? UNGROUPED_PROJECT_KEY,
-  });
+      return {
+        activeWorkspaceRefById: byId,
+        activeWorkspaceRefByKey: byKey,
+        projectKeyByWorkspaceKey: projByWs,
+      };
+    }, [workspaceGroups]);
 
   const pinnedWorkspaces = useWorkspaces({
     where: (ws) => !ws.background && ws.pinnedAt !== null,
     orderBy: ["pinnedAt", "desc"],
   });
+
+  const pinnedWorkspaceKeySet = useMemo(
+    () => new Set(pinnedWorkspaces.map((ws) => ws.key)),
+    [pinnedWorkspaces],
+  );
+
+  // Protect active workspaces that currently hold open non-agent/non-terminal tabs (Browser, Preview, plugins)
+  // or an unsaved draft agent composer tab so empty-workspace auto-delete never drops them.
+  const getProtectedWorkspaceIds = useCallback((): string[] => {
+    const wsIds = new Set<string>(activeWorkspaceRefById.keys());
+    if (active.workspace?.id) wsIds.add(active.workspace.id);
+    if (!workspaceLayout) return [...wsIds];
+
+    const protectedIds: string[] = [];
+    for (const wsId of wsIds) {
+      try {
+        const state = workspaceLayout(wsId).get();
+        const hasOtherOrDraftTab = state.tabs.some(
+          (tab) =>
+            (tab.panelId !== "paseo/agent" && tab.panelId !== "paseo/terminal") ||
+            (tab.panelId === "paseo/agent" && !tab.params.agentId),
+        );
+        if (hasOtherOrDraftTab) protectedIds.push(wsId);
+      } catch {
+        protectedIds.push(wsId);
+      }
+    }
+    return protectedIds;
+  }, [activeWorkspaceRefById, active.workspace, workspaceLayout]);
+
+  getProtectedWorkspaceIdsRef.current = getProtectedWorkspaceIds;
 
   const urgentProjectGroups = useWorkspaces({
     where: (ws) => !ws.background && ws.indicator !== "done",
@@ -626,9 +652,6 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
           ? "1"
           : "0",
         a.provider || "",
-        a.requiresAttention || a.attentionReason === "permission" || a.attentionReason === "error"
-          ? "1"
-          : "0",
         (a.title?.trim() || "Untitled session").toLowerCase(),
       ].join(KEY_SEP),
     }),
@@ -643,13 +666,17 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     },
   });
 
-  // Top status section: working (blue dot) first, then finished (green dot, most recent first).
+  // Top status section: all non-grey native Paseo statuses, ordered:
+  // 1) running (blue), 2) completed (green), 3) error (red), 4) other flagged (permission/amber, etc.)
+  // Each status bucket is sorted most-recent-first.
   const workingAgentRefs = useAgents({
     where: (a) =>
       !a.background &&
+      a.status !== "error" &&
+      a.attentionReason !== "error" &&
       a.attentionReason !== "permission" &&
       (a.status === "running" || a.status === "initializing" || a.backgroundWork.count > 0),
-    orderBy: ["lastActivityAt", "desc"],
+    orderBy: compareAgentRecencyDesc,
   });
 
   const finishedAgentRefs = useAgents({
@@ -662,11 +689,25 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
       a.requiresAttention &&
       a.attentionReason !== "permission" &&
       a.attentionReason !== "error",
-    orderBy: (a, b) => {
-      const aTime = a.lastActivityAt >= a.updatedAt ? a.lastActivityAt : a.updatedAt;
-      const bTime = b.lastActivityAt >= b.updatedAt ? b.lastActivityAt : b.updatedAt;
-      return bTime.localeCompare(aTime);
-    },
+    orderBy: compareAgentRecencyDesc,
+  });
+
+  const errorAgentRefs = useAgents({
+    where: (a) =>
+      !a.background &&
+      a.attentionReason !== "permission" &&
+      (a.status === "error" || a.attentionReason === "error"),
+    orderBy: compareAgentRecencyDesc,
+  });
+
+  const otherFlaggedAgentRefs = useAgents({
+    where: (a) =>
+      !a.background &&
+      (a.attentionReason === "permission" ||
+        (a.attentionReason !== null &&
+          a.attentionReason !== "finished" &&
+          a.attentionReason !== "error")),
+    orderBy: compareAgentRecencyDesc,
   });
 
   const activeAgentLastPromptAt = archivedQuery.data?.activeAgentLastPromptAt;
@@ -698,7 +739,6 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
         rawLastActivityAt = "",
         runningFlag = "0",
         provider = "",
-        attentionFlag = "0",
         sortTitle = "",
       ] = group.title.split(KEY_SEP);
       if (!workspaceKey) continue;
@@ -718,8 +758,6 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
         workspaceKey,
         parentAgentKey: parentRaw || null,
         provider,
-        isRunning: runningFlag === "1",
-        needsAttention: attentionFlag === "1",
         createdAt,
         lastActivityAt,
         sortTitle,
@@ -793,8 +831,6 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
       for (const entry of ws.entries) {
         if (searchSet !== null && !searchSet.has(entry.ref.key)) continue;
         if (filterProviders.size > 0 && !filterProviders.has(entry.provider)) continue;
-        if (filterStatus === "running" && !entry.isRunning) continue;
-        if (filterStatus === "attention" && !entry.needsAttention) continue;
         set.add(entry.ref.key);
       }
     }
@@ -803,7 +839,6 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     isFiltering,
     isSearching,
     filterType,
-    filterStatus,
     filterProviders,
     titleMatchingAgentRefs,
     settings.searchScope,
@@ -830,10 +865,14 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     };
     append(workingAgentRefs);
     append(finishedAgentRefs);
+    append(errorAgentRefs);
+    append(otherFlaggedAgentRefs);
     return out;
   }, [
     workingAgentRefs,
     finishedAgentRefs,
+    errorAgentRefs,
+    otherFlaggedAgentRefs,
     matchedActiveAgentKeys,
     agentWorkspaceKeyByAgentKey,
     projectKeyByWorkspaceKey,
@@ -932,8 +971,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
         } else {
           const allowTerminalsByFilter =
             filterType !== "sessions" &&
-            (filterType === "terminals" ||
-              (filterStatus === "all" && filterProviders.size === 0));
+            (filterType === "terminals" || filterProviders.size === 0);
           if (!allowTerminalsByFilter) continue;
           if (!isSearching) {
             rows.push({ kind: "terminal", itemKey: item.itemKey, ref: item.term.ref, depth: 2 });
@@ -966,7 +1004,6 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
       isSearching,
       isFiltering,
       filterType,
-      filterStatus,
       filterProviders,
       settings.searchScope,
       terminalTitleMatchIds,
@@ -1024,23 +1061,153 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     onUpdatePins: handleUpdateWorkspacePins,
   });
 
-  // Workspaces per project are already sorted by workspaceComparator (using real lastPromptAt, never polluted by unarchive).
+  // Active-tab timestamps per workspace (max lastActivityAt / min createdAt across active sessions & terminals).
+  const workspaceActiveTimes = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        readonly lastActivityAt: string;
+        readonly createdAt: string;
+        readonly hasActiveTabs: boolean;
+      }
+    >();
+    const wsKeys = new Set<string>();
+    for (const key of workspaceAgentIndex.keys()) wsKeys.add(key);
+    for (const key of allTerminalsByWs.keys()) wsKeys.add(key);
+
+    for (const wsKey of wsKeys) {
+      const wsAgents = workspaceAgentIndex.get(wsKey);
+      const termEntries = allTerminalsByWs.get(wsKey) ?? EMPTY_TERM_ENTRIES;
+      if ((wsAgents?.entries.length ?? 0) + termEntries.length === 0) continue;
+
+      let maxActivity = "";
+      let minCreated = "";
+      if (wsAgents) {
+        for (const entry of wsAgents.entries) {
+          if (entry.lastActivityAt && entry.lastActivityAt > maxActivity) {
+            maxActivity = entry.lastActivityAt;
+          }
+          if (entry.createdAt && (!minCreated || entry.createdAt < minCreated)) {
+            minCreated = entry.createdAt;
+          }
+        }
+      }
+      for (const term of termEntries) {
+        if (term.createdAt && term.createdAt > maxActivity) {
+          maxActivity = term.createdAt;
+        }
+        if (term.createdAt && (!minCreated || term.createdAt < minCreated)) {
+          minCreated = term.createdAt;
+        }
+      }
+      map.set(wsKey, {
+        lastActivityAt: maxActivity,
+        createdAt: minCreated,
+        hasActiveTabs: true,
+      });
+    }
+    return map;
+  }, [workspaceAgentIndex, allTerminalsByWs]);
+
+  // Active workspaces per project: pinned first, then ordered strictly by active child tabs
+  // (most recent active tab for "recent", earliest active tab for "created"; empty workspaces fall behind).
   const workspacesByProjectMap = useMemo(() => {
     const map = new Map<string, readonly WorkspaceRef[]>();
     for (const group of workspaceGroups) {
-      map.set(group.key, group.items);
+      const nameIndex = new Map<string, number>();
+      group.items.forEach((wsRef, idx) => nameIndex.set(wsRef.key, idx));
+
+      const sorted = [...group.items].sort((a, b) => {
+        const aPinned = pinnedWorkspaceKeySet.has(a.key);
+        const bPinned = pinnedWorkspaceKeySet.has(b.key);
+        if (aPinned !== bPinned) return aPinned ? -1 : 1;
+
+        if (settings.workspaceSort === "name") {
+          return (nameIndex.get(a.key) ?? 0) - (nameIndex.get(b.key) ?? 0);
+        }
+
+        const aTimes = workspaceActiveTimes.get(a.key);
+        const bTimes = workspaceActiveTimes.get(b.key);
+        const aHas = Boolean(aTimes?.hasActiveTabs);
+        const bHas = Boolean(bTimes?.hasActiveTabs);
+        if (aHas !== bHas) return aHas ? -1 : 1;
+
+        if (aHas && bHas && aTimes && bTimes) {
+          if (settings.workspaceSort === "created") {
+            if (aTimes.createdAt && bTimes.createdAt && aTimes.createdAt !== bTimes.createdAt) {
+              return aTimes.createdAt.localeCompare(bTimes.createdAt);
+            }
+            if (Boolean(aTimes.createdAt) !== Boolean(bTimes.createdAt)) {
+              return aTimes.createdAt ? -1 : 1;
+            }
+          } else {
+            if (
+              aTimes.lastActivityAt &&
+              bTimes.lastActivityAt &&
+              aTimes.lastActivityAt !== bTimes.lastActivityAt
+            ) {
+              return bTimes.lastActivityAt.localeCompare(aTimes.lastActivityAt);
+            }
+            if (Boolean(aTimes.lastActivityAt) !== Boolean(bTimes.lastActivityAt)) {
+              return aTimes.lastActivityAt ? -1 : 1;
+            }
+          }
+        }
+
+        return (nameIndex.get(a.key) ?? 0) - (nameIndex.get(b.key) ?? 0);
+      });
+
+      map.set(group.key, sorted);
     }
     return map;
-  }, [workspaceGroups]);
+  }, [workspaceGroups, pinnedWorkspaceKeySet, settings.workspaceSort, workspaceActiveTimes]);
 
-  // Order active projects using `projectSort` ("recent" | "name" | "created").
+  // Order active projects using `projectSort` ("recent" | "name" | "created")
+  // driven strictly by active tabs (sessions & terminals) within their active workspaces.
   const orderedProjects = useMemo(() => {
     const hiddenSet = new Set(settings.hiddenProjects);
-    const visible: { key: string; ref: ProjectRef | null; workspaces: readonly WorkspaceRef[] }[] =
-      [];
+    const visible: {
+      key: string;
+      ref: ProjectRef | null;
+      workspaces: readonly WorkspaceRef[];
+      origIdx: number;
+      hasActiveTabs: boolean;
+      lastActivityAt: string;
+      createdAt: string;
+    }[] = [];
 
     const projectRefByKey = new Map<string, ProjectRef>();
     for (const ref of allProjectRefs) projectRefByKey.set(ref.key, ref);
+
+    const pushProject = (
+      key: string,
+      ref: ProjectRef | null,
+      wsList: readonly WorkspaceRef[],
+    ) => {
+      let hasActiveTabs = false;
+      let maxActivity = "";
+      let minCreated = "";
+      for (const ws of wsList) {
+        const t = workspaceActiveTimes.get(ws.key);
+        if (!t?.hasActiveTabs) continue;
+        hasActiveTabs = true;
+        if (t.lastActivityAt && t.lastActivityAt > maxActivity) {
+          maxActivity = t.lastActivityAt;
+        }
+        if (t.createdAt && (!minCreated || t.createdAt < minCreated)) {
+          minCreated = t.createdAt;
+        }
+      }
+      visible.push({
+        key,
+        ref,
+        workspaces: wsList,
+        origIdx: visible.length,
+        hasActiveTabs,
+        lastActivityAt: maxActivity,
+        createdAt: minCreated,
+      });
+    };
 
     const seen = new Set<string>();
     for (const ref of allProjectRefs) {
@@ -1048,44 +1215,49 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
       const wsList = workspacesByProjectMap.get(ref.key) ?? [];
       if (wsList.length === 0 && !settings.showEmptyProjects) continue;
       seen.add(ref.key);
-      visible.push({ key: ref.key, ref, workspaces: wsList });
+      pushProject(ref.key, ref, wsList);
     }
 
     const ungroupedWs = workspacesByProjectMap.get(UNGROUPED_PROJECT_KEY);
     if (ungroupedWs && ungroupedWs.length > 0 && !hiddenSet.has(UNGROUPED_PROJECT_KEY)) {
-      visible.push({ key: UNGROUPED_PROJECT_KEY, ref: null, workspaces: ungroupedWs });
+      pushProject(UNGROUPED_PROJECT_KEY, null, ungroupedWs);
     }
     for (const [projKey, wsList] of workspacesByProjectMap) {
       if (projKey === UNGROUPED_PROJECT_KEY || seen.has(projKey) || hiddenSet.has(projKey)) {
         continue;
       }
-      visible.push({
-        key: projKey,
-        ref: projectRefByKey.get(projKey) ?? null,
-        workspaces: wsList,
-      });
+      pushProject(projKey, projectRefByKey.get(projKey) ?? null, wsList);
     }
 
     if (settings.projectSort === "recent") {
-      const recentOrder = new Map<string, number>();
-      projectRecentGroups.forEach((grp, idx) => recentOrder.set(grp.key, idx));
-
       visible.sort((a, b) => {
         if (a.key === UNGROUPED_PROJECT_KEY) return 1;
         if (b.key === UNGROUPED_PROJECT_KEY) return -1;
-        const aRank = recentOrder.get(a.key) ?? Number.MAX_SAFE_INTEGER;
-        const bRank = recentOrder.get(b.key) ?? Number.MAX_SAFE_INTEGER;
-        return aRank - bRank;
+        if (a.hasActiveTabs !== b.hasActiveTabs) return a.hasActiveTabs ? -1 : 1;
+        if (a.hasActiveTabs && b.hasActiveTabs) {
+          if (a.lastActivityAt && b.lastActivityAt && a.lastActivityAt !== b.lastActivityAt) {
+            return b.lastActivityAt.localeCompare(a.lastActivityAt);
+          }
+          if (Boolean(a.lastActivityAt) !== Boolean(b.lastActivityAt)) {
+            return a.lastActivityAt ? -1 : 1;
+          }
+        }
+        return a.origIdx - b.origIdx;
       });
     } else if (settings.projectSort === "created") {
-      const createdOrder = new Map<string, number>();
-      projectCreatedGroups.forEach((grp, idx) => createdOrder.set(grp.key, idx));
       visible.sort((a, b) => {
         if (a.key === UNGROUPED_PROJECT_KEY) return 1;
         if (b.key === UNGROUPED_PROJECT_KEY) return -1;
-        const aRank = createdOrder.get(a.key) ?? Number.MAX_SAFE_INTEGER;
-        const bRank = createdOrder.get(b.key) ?? Number.MAX_SAFE_INTEGER;
-        return aRank - bRank;
+        if (a.hasActiveTabs !== b.hasActiveTabs) return a.hasActiveTabs ? -1 : 1;
+        if (a.hasActiveTabs && b.hasActiveTabs) {
+          if (a.createdAt && b.createdAt && a.createdAt !== b.createdAt) {
+            return a.createdAt.localeCompare(b.createdAt);
+          }
+          if (Boolean(a.createdAt) !== Boolean(b.createdAt)) {
+            return a.createdAt ? -1 : 1;
+          }
+        }
+        return a.origIdx - b.origIdx;
       });
     }
 
@@ -1093,8 +1265,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
   }, [
     allProjectRefs,
     workspacesByProjectMap,
-    projectRecentGroups,
-    projectCreatedGroups,
+    workspaceActiveTimes,
     settings.hiddenProjects,
     settings.showEmptyProjects,
     settings.projectSort,
@@ -1156,22 +1327,52 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
 
     const groups: ArchivedProjectGroup[] = [];
     for (const proj of byProject.values()) {
+      const wsTimes = new Map<
+        string,
+        { readonly hasSessions: boolean; readonly lastActivityAt: string; readonly createdAt: string }
+      >();
+      for (const ws of proj.workspaces) {
+        let maxActivity = "";
+        let minCreated = "";
+        for (const s of ws.sessions) {
+          if (s.lastActivityAt && s.lastActivityAt > maxActivity) maxActivity = s.lastActivityAt;
+          if (s.createdAt && (!minCreated || s.createdAt < minCreated)) minCreated = s.createdAt;
+        }
+        wsTimes.set(ws.workspaceId, {
+          hasSessions: ws.sessions.length > 0,
+          lastActivityAt: maxActivity || ws.lastActivityAt,
+          createdAt: minCreated || ws.createdAt || ws.lastActivityAt,
+        });
+      }
+
       const sortedWorkspaces = [...proj.workspaces].sort((a, b) => {
         if (settings.workspaceSort === "name") {
           return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
         }
+        const aT = wsTimes.get(a.workspaceId);
+        const bT = wsTimes.get(b.workspaceId);
+        const aHas = Boolean(aT?.hasSessions);
+        const bHas = Boolean(bT?.hasSessions);
+        if (aHas !== bHas) return aHas ? -1 : 1;
+
         if (settings.workspaceSort === "created") {
-          return (a.createdAt ?? a.lastActivityAt).localeCompare(b.createdAt ?? b.lastActivityAt);
+          const aCreated = aT?.createdAt ?? a.createdAt ?? a.lastActivityAt;
+          const bCreated = bT?.createdAt ?? b.createdAt ?? b.lastActivityAt;
+          if (aCreated !== bCreated) return aCreated.localeCompare(bCreated);
+        } else {
+          const aAct = aT?.lastActivityAt ?? a.lastActivityAt;
+          const bAct = bT?.lastActivityAt ?? b.lastActivityAt;
+          if (aAct !== bAct) return bAct.localeCompare(aAct);
         }
-        return b.lastActivityAt.localeCompare(a.lastActivityAt);
+        return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
       });
 
-      const lastActivityAt = sortedWorkspaces.reduce(
-        (acc, w) => (w.lastActivityAt > acc ? w.lastActivityAt : acc),
-        "",
-      );
+      const lastActivityAt = sortedWorkspaces.reduce((acc, w) => {
+        const val = wsTimes.get(w.workspaceId)?.lastActivityAt ?? w.lastActivityAt;
+        return val > acc ? val : acc;
+      }, "");
       const createdAt = sortedWorkspaces.reduce((acc, w) => {
-        const val = w.createdAt ?? w.lastActivityAt;
+        const val = wsTimes.get(w.workspaceId)?.createdAt ?? w.createdAt ?? w.lastActivityAt;
         return acc === "" || (val && val < acc) ? val : acc;
       }, "");
 
@@ -1190,9 +1391,13 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
         return a.projectName.toLowerCase().localeCompare(b.projectName.toLowerCase());
       }
       if (settings.projectSort === "created") {
-        return a.createdAt.localeCompare(b.createdAt);
+        if (a.createdAt !== b.createdAt) return a.createdAt.localeCompare(b.createdAt);
+      } else {
+        if (a.lastActivityAt !== b.lastActivityAt) {
+          return b.lastActivityAt.localeCompare(a.lastActivityAt);
+        }
       }
-      return b.lastActivityAt.localeCompare(a.lastActivityAt);
+      return a.projectName.toLowerCase().localeCompare(b.projectName.toLowerCase());
     });
 
     return groups;
@@ -1275,23 +1480,18 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
   );
 
   const anyExpanded = useMemo(() => {
-    if (settings.showPinnedSection && pinnedWorkspaces.length > 0 && !collapsedProjectsSet.has(PINNED_SECTION_KEY)) {
+    if (
+      settings.showPinnedSection &&
+      pinnedWorkspaces.length > 0 &&
+      !collapsedProjectsSet.has(PINNED_SECTION_KEY)
+    ) {
       return true;
     }
     for (const proj of orderedProjects) {
       if (!collapsedProjectsSet.has(proj.key)) return true;
-      for (const ws of proj.workspaces) {
-        if (!collapsedWorkspacesSet.has(ws.key)) return true;
-      }
     }
-    if (archivedProjects.length > 0) {
-      if (!settings.archivedSectionCollapsed) return true;
-      for (const proj of archivedProjects) {
-        if (!collapsedArchivedProjectsSet.has(proj.projectId)) return true;
-        for (const ws of proj.workspaces) {
-          if (!collapsedArchivedWorkspacesSet.has(ws.workspaceId)) return true;
-        }
-      }
+    if (archivedProjects.length > 0 && !settings.archivedSectionCollapsed) {
+      return true;
     }
     return false;
   }, [
@@ -1299,11 +1499,8 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     settings.archivedSectionCollapsed,
     pinnedWorkspaces.length,
     orderedProjects,
-    archivedProjects,
+    archivedProjects.length,
     collapsedProjectsSet,
-    collapsedWorkspacesSet,
-    collapsedArchivedProjectsSet,
-    collapsedArchivedWorkspacesSet,
   ]);
 
   const toggleExpandCollapseAll = useCallback(() => {
@@ -1439,16 +1636,123 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     [paseo, invalidateArchived, toast],
   );
 
+  const inFlightPruneWsRef = useRef(new Set<string>());
+  const clearDeletedWorkspacePinsRef = useRef<(wsKeys: readonly string[]) => void>(() => {});
+
+  const requestPruneIfEmpty = useCallback(
+    async (hostId: string, workspaceId: string, wsKey?: string) => {
+      if (!hostId || !workspaceId || inFlightPruneWsRef.current.has(workspaceId)) return;
+      inFlightPruneWsRef.current.add(workspaceId);
+      try {
+        const res = await pruneEmptyWorkspace({
+          hostId,
+          workspaceId,
+          protectedWorkspaceIds: getProtectedWorkspaceIdsRef.current(),
+        });
+        if (res.deletedWorkspace && wsKey) {
+          clearDeletedWorkspacePinsRef.current([wsKey]);
+        }
+        if (res.deletedWorkspace || res.deletedProject) {
+          invalidateArchived();
+        }
+      } catch {
+        // Ignore non-local host or transient errors during background pruning.
+      } finally {
+        inFlightPruneWsRef.current.delete(workspaceId);
+      }
+    },
+    [pruneEmptyWorkspace, invalidateArchived],
+  );
+
+  // Auto-prune active workspace when the user closes its last open tab (Browser, Preview, Terminal, Draft, plugin panel).
+  const activeWsRefForPrune = active.workspace;
+  useEffect(() => {
+    if (!workspaceLayout || !activeWsRefForPrune || layout.compact) return;
+    const wsId = activeWsRefForPrune.id;
+    const wsKey = activeWsRefForPrune.key;
+    const hostId = activeWsRefForPrune.hostId;
+
+    let handle: ReturnType<typeof workspaceLayout>;
+    try {
+      handle = workspaceLayout(wsId);
+    } catch {
+      return;
+    }
+
+    let prevTabCount = 0;
+    try {
+      prevTabCount = handle.get().tabs.length;
+    } catch {
+      prevTabCount = 0;
+    }
+
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const unsubscribe = handle.subscribe(() => {
+      let nextCount = 0;
+      try {
+        nextCount = handle.get().tabs.length;
+      } catch {
+        return;
+      }
+      if (nextCount > 0 && timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      } else if (nextCount === 0 && prevTabCount > 0) {
+        if (timer !== null) clearTimeout(timer);
+        timer = setTimeout(() => {
+          timer = null;
+          try {
+            if (handle.get().tabs.length > 0) return;
+          } catch {
+            return;
+          }
+          void requestPruneIfEmpty(hostId, wsId, wsKey);
+        }, 250);
+      }
+      prevTabCount = nextCount;
+    });
+
+    return () => {
+      if (timer !== null) clearTimeout(timer);
+      unsubscribe();
+    };
+  }, [workspaceLayout, activeWsRefForPrune, layout.compact, requestPruneIfEmpty]);
+
+  // Auto-prune any active workspace whose last live terminal exits (e.g. `exit` in shell or closing tab in top bar).
+  const prevTerminalCountsByWsRef = useRef(new Map<string, number>());
+  useEffect(() => {
+    const prev = prevTerminalCountsByWsRef.current;
+    const next = new Map<string, number>();
+    for (const [wsKey, entries] of allTerminalsByWs) {
+      next.set(wsKey, entries.length);
+    }
+    for (const [wsKey, prevCount] of prev) {
+      const nextCount = next.get(wsKey) ?? 0;
+      if (prevCount > 0 && nextCount === 0) {
+        const wsRef = activeWorkspaceRefByKey.get(wsKey);
+        const wsAgents = workspaceAgentIndex.get(wsKey);
+        if (wsRef && (!wsAgents || wsAgents.entries.length === 0)) {
+          void requestPruneIfEmpty(wsRef.hostId, wsRef.id, wsKey);
+        }
+      }
+    }
+    prevTerminalCountsByWsRef.current = next;
+  }, [allTerminalsByWs, activeWorkspaceRefByKey, workspaceAgentIndex, requestPruneIfEmpty]);
+
   const killTerminal = useCallback(
     async (wsKey: string, termRef: TerminalRef) => {
       try {
         await paseo.terminals.ref(termRef).kill();
         unpinManualTab(wsKey, tabItemKeyForTerminal(termRef.id));
+        const wsRef = activeWorkspaceRefByKey.get(wsKey);
+        if (wsRef) {
+          void requestPruneIfEmpty(termRef.hostId, wsRef.id, wsKey);
+        }
       } catch (err) {
         toast.error(err instanceof Error ? err.message : "Could not close terminal");
       }
     },
-    [paseo, toast, unpinManualTab],
+    [paseo, toast, unpinManualTab, activeWorkspaceRefByKey, requestPruneIfEmpty],
   );
 
   const archiveAgent = useCallback(
@@ -1672,8 +1976,11 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     [update],
   );
 
+  clearDeletedWorkspacePinsRef.current = clearDeletedWorkspacePins;
+
   const promptDeleteActiveSession = useCallback(
     (wsKey: string, agentRef: AgentRef, info: { title: string; running: boolean }) => {
+      const wsId = activeWorkspaceRefByKey.get(wsKey)?.id;
       setConfirmDialog({
         title: "Delete session permanently",
         body: info.running
@@ -1683,17 +1990,39 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
         danger: true,
         onConfirm: async () => {
           try {
-            await deleteAgent({ hostId: agentRef.hostId, agentId: agentRef.id });
-            unpinManualTab(wsKey, tabItemKeyForAgent(agentRef.id));
+            const res = await deleteAgent({
+              hostId: agentRef.hostId,
+              agentId: agentRef.id,
+              workspaceId: wsId,
+              protectedWorkspaceIds: getProtectedWorkspaceIdsRef.current(),
+            });
+            if (res.deletedWorkspace) {
+              clearDeletedWorkspacePins([wsKey]);
+            } else {
+              unpinManualTab(wsKey, tabItemKeyForAgent(agentRef.id));
+            }
             invalidateArchived();
-            toast.show(`Deleted ${info.title}`);
+            toast.show(
+              res.deletedProject
+                ? `Deleted ${info.title} and empty project`
+                : res.deletedWorkspace
+                  ? `Deleted ${info.title} and empty workspace`
+                  : `Deleted ${info.title}`,
+            );
           } catch (err) {
             toast.error(err instanceof Error ? err.message : "Could not delete session");
           }
         },
       });
     },
-    [deleteAgent, unpinManualTab, invalidateArchived, toast],
+    [
+      activeWorkspaceRefByKey,
+      deleteAgent,
+      clearDeletedWorkspacePins,
+      unpinManualTab,
+      invalidateArchived,
+      toast,
+    ],
   );
 
   const promptDeleteArchivedSession = useCallback(
@@ -1711,12 +2040,15 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
               hostId: archivedHostId,
               agentId: session.id,
               workspaceId: session.workspaceId,
+              protectedWorkspaceIds: getProtectedWorkspaceIdsRef.current(),
             });
             invalidateArchived();
             toast.show(
-              res.deletedWorkspace
-                ? `Deleted ${title} and empty archived workspace`
-                : `Deleted ${title}`,
+              res.deletedProject
+                ? `Deleted ${title} and empty project`
+                : res.deletedWorkspace
+                  ? `Deleted ${title} and empty workspace`
+                  : `Deleted ${title}`,
             );
           } catch (err) {
             toast.error(err instanceof Error ? err.message : "Could not delete session");
@@ -2636,7 +2968,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
         ) : null}
 
         {visibleProjects.map((proj) => {
-          const isCollapsed = !isSearching && collapsedProjectsSet.has(proj.key);
+          const isCollapsed = !isFiltering && collapsedProjectsSet.has(proj.key);
           const hostLabel =
             multiHost && proj.ref ? (hostLabelById.get(proj.ref.hostId) ?? null) : null;
           const urgency = projectUrgencyMap.get(proj.key) ?? "none";
@@ -2977,14 +3309,12 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
         compact={layout.compact}
         hostId={archivedHostId ?? onlineHostIds[0] ?? null}
         filterType={filterType}
-        filterStatus={filterStatus}
         filterProviders={filterProviders}
         availableProviders={availableProviders}
         hasActiveFilters={hasActiveFilters}
         p={p}
         onClose={() => setFilterPopoverOpen(false)}
         onChangeType={setFilterType}
-        onChangeStatus={setFilterStatus}
         onToggleProvider={toggleFilterProvider}
         onClearAll={clearAllFilters}
       />

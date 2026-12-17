@@ -21,7 +21,6 @@ const SEARCH_SCOPE_OPTIONS: readonly { value: SearchScope; label: string }[] = [
 ];
 
 export type FilterTypeMode = "all" | "sessions" | "terminals";
-export type FilterStatusMode = "all" | "running" | "attention";
 
 export interface PopoverAnchor {
   readonly left: number;
@@ -344,14 +343,12 @@ export function FilterPopover({
   compact,
   hostId,
   filterType,
-  filterStatus,
   filterProviders,
   availableProviders,
   hasActiveFilters,
   p,
   onClose,
   onChangeType,
-  onChangeStatus,
   onToggleProvider,
   onClearAll,
 }: {
@@ -360,14 +357,12 @@ export function FilterPopover({
   compact: boolean;
   hostId: string | null;
   filterType: FilterTypeMode;
-  filterStatus: FilterStatusMode;
   filterProviders: ReadonlySet<string>;
   availableProviders: readonly string[];
   hasActiveFilters: boolean;
   p: SidebarPalette;
   onClose(): void;
   onChangeType(mode: FilterTypeMode): void;
-  onChangeStatus(mode: FilterStatusMode): void;
   onToggleProvider(provider: string): void;
   onClearAll(): void;
 }) {
@@ -406,51 +401,6 @@ export function FilterPopover({
           compact={compact}
           p={p}
           onPress={() => onChangeType("terminals")}
-        />
-
-        <Divider p={p} />
-
-        <SectionLabel label="Status" p={p} />
-        <OptionRow
-          label="Any status"
-          selected={filterStatus === "all"}
-          compact={compact}
-          p={p}
-          onPress={() => onChangeStatus("all")}
-        />
-        <OptionRow
-          label="Running"
-          selected={filterStatus === "running"}
-          leading={
-            <View
-              style={{
-                width: 8,
-                height: 8,
-                borderRadius: 4,
-                backgroundColor: p.statusRunning,
-              }}
-            />
-          }
-          compact={compact}
-          p={p}
-          onPress={() => onChangeStatus(filterStatus === "running" ? "all" : "running")}
-        />
-        <OptionRow
-          label="Needs attention"
-          selected={filterStatus === "attention"}
-          leading={
-            <View
-              style={{
-                width: 8,
-                height: 8,
-                borderRadius: 4,
-                backgroundColor: p.statusSuccess,
-              }}
-            />
-          }
-          compact={compact}
-          p={p}
-          onPress={() => onChangeStatus(filterStatus === "attention" ? "all" : "attention")}
         />
 
         {availableProviders.length > 0 ? (

@@ -36,7 +36,10 @@ export type ArchivedWorkspaceItem = z.infer<typeof archivedWorkspaceSchema>;
 
 export const listArchivedRpc = defineRpc({
   name: "sidebarly.archived.list",
-  input: z.object({}),
+  input: z.object({
+    protectedWorkspaceIds: z.array(z.string()).optional(),
+    pruneEmptyActive: z.boolean().optional(),
+  }),
   output: z.object({
     hostId: z.string().nullable(),
     workspaces: z.array(archivedWorkspaceSchema),
@@ -114,10 +117,26 @@ export const deleteAgentRpc = defineRpc({
     hostId: z.string(),
     agentId: z.string(),
     workspaceId: z.string().optional(),
+    protectedWorkspaceIds: z.array(z.string()).optional(),
   }),
   output: z.object({
     ok: z.literal(true),
     deletedWorkspace: z.boolean().optional(),
+    deletedProject: z.boolean().optional(),
+  }),
+});
+
+export const pruneEmptyWorkspaceRpc = defineRpc({
+  name: "sidebarly.workspace.prune_if_empty",
+  input: z.object({
+    hostId: z.string(),
+    workspaceId: z.string(),
+    protectedWorkspaceIds: z.array(z.string()).optional(),
+  }),
+  output: z.object({
+    ok: z.literal(true),
+    deletedWorkspace: z.boolean(),
+    deletedProject: z.boolean(),
   }),
 });
 

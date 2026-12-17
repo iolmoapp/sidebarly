@@ -12,6 +12,7 @@ import type {
   getNewTabMenuRpc,
   launchTerminalRpc,
   listArchivedRpc,
+  pruneEmptyWorkspaceRpc,
   renameAgentRpc,
   renameTerminalRpc,
   renameWorkspaceRpc,
@@ -30,6 +31,8 @@ const MAX_SEARCH_TERMS = 6;
 const MAX_TERMINALS_TO_SCAN = 40;
 const TERMINAL_CAPTURE_TIMEOUT_MS = 1500;
 const BATCH_CONCURRENCY = 4;
+const ACTIVE_WORKSPACE_PRUNE_GRACE_MS = 30_000;
+const NEW_PROJECT_PRUNE_GRACE_MS = 60_000;
 
 interface SqliteStatement {
   all(...params: unknown[]): Record<string, unknown>[];
@@ -107,6 +110,10 @@ async function recordDeletedWorkspaceIds(ids: Iterable<string>): Promise<void> {
 }
 
 export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () => void) {
+  let hasCompletedInitialProjectSweep = false;
+  const knownProjectIds = new Set<string>();
+  const newlySeenProjectAt = new Map<string, number>();
+
   async function verifyOwnHost(hostId: string): Promise<void> {
     const ownHostId = await pool.call(async (daemon) => {
       return daemon.getLastServerInfoMessage()?.serverId ?? null;
@@ -219,19 +226,174 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
     return deleted;
   }
 
-  async function collectActiveWorkspaceIds(daemon: LocalDaemonClient): Promise<Set<string>> {
-    const ids = new Set<string>();
+  async function collectActiveWorkspaceProjectMap(
+    daemon: LocalDaemonClient,
+  ): Promise<{ byId: Map<string, string>; complete: boolean }> {
+    const byId = new Map<string, string>();
+    let complete = true;
     let cursor: string | undefined;
     for (let page = 0; page < MAX_ACTIVE_WORKSPACE_PAGES; page += 1) {
       const res = await daemon
         .fetchWorkspaces({ page: { limit: PAGE_SIZE, ...(cursor ? { cursor } : {}) } })
         .catch(() => null);
-      if (!res || res.entries.length === 0) break;
-      for (const ws of res.entries) ids.add(ws.id);
+      if (!res) {
+        complete = false;
+        break;
+      }
+      if (res.entries.length === 0) break;
+      for (const ws of res.entries) byId.set(ws.id, ws.projectId);
       if (!res.pageInfo?.hasMore || !res.pageInfo.nextCursor) break;
+      if (page === MAX_ACTIVE_WORKSPACE_PAGES - 1) complete = false;
       cursor = res.pageInfo.nextCursor;
     }
-    return ids;
+    return { byId, complete };
+  }
+
+  async function collectActiveWorkspaceIds(daemon: LocalDaemonClient): Promise<Set<string>> {
+    const { byId } = await collectActiveWorkspaceProjectMap(daemon);
+    return new Set(byId.keys());
+  }
+
+  /** Conservative check: returns true if any matching non-background agent exists or if the query fails. */
+  async function hasAnyWorkspaceAgent(
+    daemon: LocalDaemonClient,
+    workspaceId: string,
+    archivedOnly: boolean,
+  ): Promise<boolean> {
+    const res = await daemon
+      .fetchAgents({
+        filter: {
+          workspaceId,
+          includeBackground: false,
+          ...(archivedOnly ? { archivedOnly: true } : {}),
+        },
+        page: { limit: 20 },
+      })
+      .catch(() => null);
+    if (!res) return true;
+    return res.entries.some((entry) =>
+      archivedOnly
+        ? Boolean(entry.agent.archivedAt) && !entry.agent.background
+        : !entry.agent.archivedAt && !entry.agent.background,
+    );
+  }
+
+  /** Removes a Paseo project record (never files on disk) when it has 0 active workspaces and 0 archived items. */
+  async function pruneProjectIfEmpty(
+    daemon: LocalDaemonClient,
+    projectId: string,
+  ): Promise<boolean> {
+    if (!projectId || projectId.startsWith("cwd:") || projectId.startsWith("__sidebarly_")) {
+      return false;
+    }
+    const projectsRes = await daemon.listProjects().catch(() => null);
+    if (!projectsRes || !projectsRes.projects.some((p) => p.projectId === projectId)) {
+      return false;
+    }
+
+    const { byId: activeWsMap, complete: activeWsComplete } =
+      await collectActiveWorkspaceProjectMap(daemon);
+    if (!activeWsComplete) return false;
+    for (const wsProjId of activeWsMap.values()) {
+      if (wsProjId === projectId) return false;
+    }
+
+    const deletedWorkspaceIds = await readDeletedWorkspaceIds();
+    const archivedAgentWsIds = new Set<string>();
+    let agentCursor: string | undefined;
+    for (let page = 0; page < MAX_ARCHIVED_AGENT_PAGES; page += 1) {
+      const res = await daemon
+        .fetchAgents({
+          filter: { archivedOnly: true, includeBackground: false },
+          page: { limit: PAGE_SIZE, ...(agentCursor ? { cursor: agentCursor } : {}) },
+        })
+        .catch(() => null);
+      if (!res) return false;
+      if (res.entries.length === 0) break;
+      for (const entry of res.entries) {
+        const ag = entry.agent;
+        if (!ag.archivedAt || ag.background) continue;
+        if (ag.workspaceId) archivedAgentWsIds.add(ag.workspaceId);
+        const proj = entry.project as { projectId?: string } | undefined;
+        if (proj?.projectId === projectId) return false;
+      }
+      if (!res.pageInfo?.hasMore || !res.pageInfo.nextCursor) break;
+      if (page === MAX_ARCHIVED_AGENT_PAGES - 1) return false;
+      agentCursor = res.pageInfo.nextCursor;
+    }
+
+    const emptyArchivedWsIds: string[] = [];
+    let wsBefore: { archivedAt: string; workspaceId: string } | undefined;
+    for (let page = 0; page < MAX_ARCHIVED_WORKSPACE_PAGES; page += 1) {
+      const res = await daemon
+        .listArchivedWorkspaces({
+          limit: PAGE_SIZE,
+          includeBackground: false,
+          ...(wsBefore ? { before: wsBefore } : {}),
+        })
+        .catch(() => null);
+      if (!res) return false;
+      if (res.workspaces.length === 0) break;
+      for (const ws of res.workspaces) {
+        if (ws.projectId !== projectId || deletedWorkspaceIds.has(ws.workspaceId)) continue;
+        if (archivedAgentWsIds.has(ws.workspaceId)) return false;
+        emptyArchivedWsIds.push(ws.workspaceId);
+      }
+      if (!res.hasMore) break;
+      if (page === MAX_ARCHIVED_WORKSPACE_PAGES - 1) return false;
+      const last = res.workspaces[res.workspaces.length - 1];
+      if (!last) break;
+      wsBefore = { archivedAt: last.archivedAt, workspaceId: last.workspaceId };
+    }
+
+    if (emptyArchivedWsIds.length > 0) {
+      await recordDeletedWorkspaceIds(emptyArchivedWsIds);
+    }
+
+    const removed = await daemon
+      .removeProject(projectId)
+      .then(() => true)
+      .catch(() => false);
+    if (removed) {
+      knownProjectIds.delete(projectId);
+      newlySeenProjectAt.delete(projectId);
+    }
+    return removed;
+  }
+
+  /** Auto-deletes an active workspace (and its parent project if empty) when it has 0 tabs and no archived counterpart. */
+  async function pruneActiveWorkspaceIfEmpty(
+    daemon: LocalDaemonClient,
+    workspaceId: string,
+    protectedWorkspaceIds?: readonly string[],
+  ): Promise<{ deletedWorkspace: boolean; deletedProject: boolean }> {
+    if (!workspaceId || workspaceId.startsWith("cwd:")) {
+      return { deletedWorkspace: false, deletedProject: false };
+    }
+    if (!Array.isArray(protectedWorkspaceIds) || protectedWorkspaceIds.includes(workspaceId)) {
+      return { deletedWorkspace: false, deletedProject: false };
+    }
+
+    const { byId: activeWsMap } = await collectActiveWorkspaceProjectMap(daemon);
+    const projectId = activeWsMap.get(workspaceId);
+    if (projectId === undefined) {
+      return { deletedWorkspace: false, deletedProject: false };
+    }
+
+    const [hasActiveAgents, hasArchivedAgents, listedTerms] = await Promise.all([
+      hasAnyWorkspaceAgent(daemon, workspaceId, false),
+      hasAnyWorkspaceAgent(daemon, workspaceId, true),
+      daemon.listTerminals(undefined, undefined, { workspaceId }).catch(() => null),
+    ]);
+
+    if (hasActiveAgents || hasArchivedAgents || !listedTerms || listedTerms.terminals.length > 0) {
+      return { deletedWorkspace: false, deletedProject: false };
+    }
+
+    await daemon.archiveWorkspace(workspaceId, undefined, { force: true });
+    await recordDeletedWorkspaceIds([workspaceId]);
+    const deletedProject = projectId ? await pruneProjectIfEmpty(daemon, projectId) : false;
+    return { deletedWorkspace: true, deletedProject };
   }
 
   /** Restores only the workspace record while keeping previously archived sessions archived. */
@@ -342,6 +504,7 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
   ): Promise<RpcOutput<typeof deleteAgentRpc>> {
     await verifyOwnHost(input.hostId);
     let deletedWorkspace = false;
+    let deletedProject = false;
 
     await pool.call(async (daemon) => {
       let workspaceId = input.workspaceId;
@@ -352,22 +515,69 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
 
       await daemon.deleteAgent(input.agentId);
 
-      // If the session belonged to an actually archived workspace that now has no archived sessions left,
-      // automatically delete (tombstone) the archived workspace; never touch active/label workspaces.
       if (workspaceId && !workspaceId.startsWith("cwd:")) {
-        const activeWsIds = await collectActiveWorkspaceIds(daemon);
-        if (!activeWsIds.has(workspaceId)) {
-          const remainingArchived = await collectWorkspaceArchivedAgentIds(daemon, workspaceId);
-          if (remainingArchived.size === 0) {
+        const { byId: activeWsMap } = await collectActiveWorkspaceProjectMap(daemon);
+        if (!activeWsMap.has(workspaceId)) {
+          // Actually archived workspace left with 0 archived sessions -> tombstone workspace & prune empty project.
+          const hasArchived = await hasAnyWorkspaceAgent(daemon, workspaceId, true);
+          if (!hasArchived) {
+            let archivedProjectId = "";
+            let wsBefore: { archivedAt: string; workspaceId: string } | undefined;
+            for (let page = 0; page < MAX_ARCHIVED_WORKSPACE_PAGES; page += 1) {
+              const res = await daemon
+                .listArchivedWorkspaces({
+                  limit: PAGE_SIZE,
+                  includeBackground: false,
+                  ...(wsBefore ? { before: wsBefore } : {}),
+                })
+                .catch(() => null);
+              if (!res || res.workspaces.length === 0) break;
+              const match = res.workspaces.find((w) => w.workspaceId === workspaceId);
+              if (match) {
+                archivedProjectId = match.projectId;
+                break;
+              }
+              if (!res.hasMore) break;
+              const last = res.workspaces[res.workspaces.length - 1];
+              if (!last) break;
+              wsBefore = { archivedAt: last.archivedAt, workspaceId: last.workspaceId };
+            }
             await recordDeletedWorkspaceIds([workspaceId]);
             deletedWorkspace = true;
+            if (archivedProjectId) {
+              deletedProject = await pruneProjectIfEmpty(daemon, archivedProjectId);
+            }
           }
+        } else {
+          // Active workspace left with 0 active tabs and no archived label counterpart -> auto-delete workspace & project.
+          const pruned = await pruneActiveWorkspaceIfEmpty(
+            daemon,
+            workspaceId,
+            input.protectedWorkspaceIds,
+          );
+          deletedWorkspace = pruned.deletedWorkspace;
+          deletedProject = pruned.deletedProject;
         }
       }
     }, 30_000);
 
     notifyArchivedChanged();
-    return { ok: true, deletedWorkspace };
+    return { ok: true, deletedWorkspace, deletedProject };
+  }
+
+  async function handlePruneEmptyWorkspace(
+    input: RpcInput<typeof pruneEmptyWorkspaceRpc>,
+  ): Promise<RpcOutput<typeof pruneEmptyWorkspaceRpc>> {
+    await verifyOwnHost(input.hostId);
+    const result = await pool.call(
+      (daemon) =>
+        pruneActiveWorkspaceIfEmpty(daemon, input.workspaceId, input.protectedWorkspaceIds),
+      30_000,
+    );
+    if (result.deletedWorkspace || result.deletedProject) {
+      notifyArchivedChanged();
+    }
+    return { ok: true, ...result };
   }
 
   async function handleDeleteWorkspace(
@@ -388,14 +598,25 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
         const archivedIds = await collectWorkspaceArchivedAgentIds(daemon, input.workspaceId);
         deletedAgentCount = await deleteAgentIds(daemon, archivedIds);
         // Guard against tombstoning if the workspace was restored concurrently.
-        const activeWsIds = await collectActiveWorkspaceIds(daemon);
-        if (!activeWsIds.has(input.workspaceId)) {
+        const { byId: activeWsMap } = await collectActiveWorkspaceProjectMap(daemon);
+        if (!activeWsMap.has(input.workspaceId)) {
+          let archivedProjectId = "";
+          const listed = await daemon
+            .listArchivedWorkspaces({ limit: PAGE_SIZE, includeBackground: false })
+            .catch(() => null);
+          archivedProjectId =
+            listed?.workspaces.find((w) => w.workspaceId === input.workspaceId)?.projectId ?? "";
           await recordDeletedWorkspaceIds([input.workspaceId]);
+          if (archivedProjectId) {
+            await pruneProjectIfEmpty(daemon, archivedProjectId);
+          }
         }
         return;
       }
 
       // Active workspace: kill terminals, permanently delete all active + archived sessions, remove from active, tombstone.
+      const { byId: activeWsMap } = await collectActiveWorkspaceProjectMap(daemon);
+      const projectId = activeWsMap.get(input.workspaceId) ?? "";
       await killWorkspaceTerminals(daemon, input.workspaceId);
       const [activeIds, archivedIds] = await Promise.all([
         collectWorkspaceActiveAgentIds(daemon, input.workspaceId),
@@ -404,6 +625,9 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
       deletedAgentCount = await deleteAgentIds(daemon, [...activeIds, ...archivedIds]);
       await daemon.archiveWorkspace(input.workspaceId, undefined, { force: true });
       await recordDeletedWorkspaceIds([input.workspaceId]);
+      if (projectId) {
+        await pruneProjectIfEmpty(daemon, projectId);
+      }
     }, 60_000);
 
     notifyArchivedChanged();
@@ -498,13 +722,19 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
     return { ok: true, deletedAgentCount, deletedWorkspaceCount };
   }
 
-  async function handleListArchived(): Promise<RpcOutput<typeof listArchivedRpc>> {
+  async function handleListArchived(
+    input: RpcInput<typeof listArchivedRpc> = {},
+  ): Promise<RpcOutput<typeof listArchivedRpc>> {
     const deletedWorkspaceIds = await readDeletedWorkspaceIds();
     return pool.call(async (daemon) => {
       const hostId = daemon.getLastServerInfoMessage()?.serverId ?? null;
+      const now = Date.now();
 
-      // 1. Active workspaces (paginated within Paseo's limit <= 200) + projects + active agent prompt timestamps.
-      const projectsRes = await daemon.listProjects().catch(() => null);
+      // 1. Active workspaces (paginated within Paseo's limit <= 200) + projects + active agent prompt timestamps + terminals.
+      const [projectsRes, terminalsRes] = await Promise.all([
+        daemon.listProjects().catch(() => null),
+        daemon.listTerminals().catch(() => null),
+      ]);
       const projectMetaById = new Map<string, { name: string; rootPath: string }>();
       for (const proj of projectsRes?.projects ?? []) {
         projectMetaById.set(proj.projectId, {
@@ -513,7 +743,31 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
         });
       }
 
+      // Track newly added projects after the initial retroactive sweep so freshly added projects get a grace window.
+      if (projectsRes) {
+        if (!hasCompletedInitialProjectSweep) {
+          for (const proj of projectsRes.projects) knownProjectIds.add(proj.projectId);
+          hasCompletedInitialProjectSweep = true;
+        } else {
+          for (const proj of projectsRes.projects) {
+            if (!knownProjectIds.has(proj.projectId)) {
+              knownProjectIds.add(proj.projectId);
+              newlySeenProjectAt.set(proj.projectId, now);
+            }
+          }
+        }
+      }
+
+      const activeTerminalWsIds = new Set<string>();
+      const activeTerminalCwds = new Set<string>();
+      for (const term of terminalsRes?.terminals ?? []) {
+        if (term.workspaceId) activeTerminalWsIds.add(term.workspaceId);
+        else if (term.cwd) activeTerminalCwds.add(term.cwd);
+      }
+
       const activeAgentLastPromptAt: Record<string, string> = {};
+      const activeAgentWsIds = new Set<string>();
+      let activeAgentsComplete = true;
       let activeAgentCursor: string | undefined;
       for (let page = 0; page < MAX_ARCHIVED_AGENT_PAGES; page += 1) {
         const res = await daemon
@@ -522,14 +776,20 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
             page: { limit: PAGE_SIZE, ...(activeAgentCursor ? { cursor: activeAgentCursor } : {}) },
           })
           .catch(() => null);
-        if (!res || res.entries.length === 0) break;
+        if (!res) {
+          activeAgentsComplete = false;
+          break;
+        }
+        if (res.entries.length === 0) break;
         for (const entry of res.entries) {
           const ag = entry.agent;
           if (ag.archivedAt || ag.background) continue;
+          if (ag.workspaceId) activeAgentWsIds.add(ag.workspaceId);
           const promptAt = toIsoString(ag.lastUserMessageAt) ?? toIsoString(ag.createdAt);
           if (promptAt) activeAgentLastPromptAt[ag.id] = promptAt;
         }
         if (!res.pageInfo?.hasMore || !res.pageInfo.nextCursor) break;
+        if (page === MAX_ARCHIVED_AGENT_PAGES - 1) activeAgentsComplete = false;
         activeAgentCursor = res.pageInfo.nextCursor;
       }
 
@@ -586,6 +846,7 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
       // 2. Paginate archived workspaces.
       const archivedWorkspacesById = new Map<string, ArchivedWorkspaceItem>();
       const allArchivedProjectIds = new Set<string>();
+      let archivedWorkspacesComplete = true;
       let wsBefore: { archivedAt: string; workspaceId: string } | undefined;
       for (let page = 0; page < MAX_ARCHIVED_WORKSPACE_PAGES; page += 1) {
         const res = await daemon
@@ -595,7 +856,11 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
             ...(wsBefore ? { before: wsBefore } : {}),
           })
           .catch(() => null);
-        if (!res || res.workspaces.length === 0) break;
+        if (!res) {
+          archivedWorkspacesComplete = false;
+          break;
+        }
+        if (res.workspaces.length === 0) break;
         for (const ws of res.workspaces) {
           if (ws.projectId) allArchivedProjectIds.add(ws.projectId);
           if (archivedWorkspacesById.has(ws.workspaceId)) continue;
@@ -618,6 +883,7 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
           });
         }
         if (!res.hasMore) break;
+        if (page === MAX_ARCHIVED_WORKSPACE_PAGES - 1) archivedWorkspacesComplete = false;
         const last = res.workspaces[res.workspaces.length - 1];
         if (!last) break;
         wsBefore = { archivedAt: last.archivedAt, workspaceId: last.workspaceId };
@@ -738,7 +1004,7 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
             branch: activeWs.branch,
             isWorkspaceArchived: false,
             archivedAt: null,
-            createdAt: activeWs.createdAt ?? (earliestCreated || null),
+            createdAt: earliestCreated || activeWs.createdAt || null,
             lastActivityAt: latestActivity,
             sessions,
           });
@@ -765,8 +1031,10 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
         });
       }
 
-      // 5. Auto-delete (retroactively & live) any actually archived workspace left with 0 archived sessions,
-      // and any actually archived project left with 0 active workspaces and 0 remaining archived workspaces.
+      // 5. Auto-delete (retroactively & live):
+      // - empty archived workspaces (0 archived sessions),
+      // - empty active workspaces (0 active sessions, 0 terminals, 0 other open tabs, and no archived label counterpart),
+      // - empty projects (0 remaining active workspaces and 0 remaining archived workspaces/sessions).
       if (activeWorkspacesComplete && archivedAgentsComplete) {
         const emptyArchivedWsIds: string[] = [];
         for (const [wsId, ws] of workspacesMap) {
@@ -784,6 +1052,49 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
           await recordDeletedWorkspaceIds(emptyArchivedWsIds);
         }
 
+        const canPruneActive =
+          input.pruneEmptyActive === true &&
+          Array.isArray(input.protectedWorkspaceIds) &&
+          activeAgentsComplete &&
+          archivedWorkspacesComplete &&
+          terminalsRes !== null &&
+          projectsRes !== null;
+
+        if (canPruneActive) {
+          const protectedSet = new Set(input.protectedWorkspaceIds);
+          const prunedActiveWsIds: string[] = [];
+          for (const [wsId, activeWs] of [...activeWorkspaceById.entries()]) {
+            if (wsId.startsWith("cwd:")) continue;
+            if (protectedSet.has(wsId)) continue;
+            if (activeAgentWsIds.has(wsId)) continue;
+            if (
+              activeTerminalWsIds.has(wsId) ||
+              (activeWs.directory && activeTerminalCwds.has(activeWs.directory))
+            ) {
+              continue;
+            }
+            // Keep active workspaces that have an archived label counterpart (archived sessions belonging to them).
+            if (archivedSessionsByWs.has(wsId)) continue;
+            if (activeWs.createdAt) {
+              const createdMs = Date.parse(activeWs.createdAt);
+              if (Number.isFinite(createdMs) && now - createdMs < ACTIVE_WORKSPACE_PRUNE_GRACE_MS) {
+                continue;
+              }
+            }
+            const archivedOk = await daemon
+              .archiveWorkspace(wsId, undefined, { force: true })
+              .then(() => true)
+              .catch(() => false);
+            if (archivedOk) {
+              prunedActiveWsIds.push(wsId);
+              activeWorkspaceById.delete(wsId);
+            }
+          }
+          if (prunedActiveWsIds.length > 0) {
+            await recordDeletedWorkspaceIds(prunedActiveWsIds);
+          }
+        }
+
         const activeProjectIds = new Set<string>();
         for (const ws of activeWorkspaceById.values()) {
           if (ws.projectId) activeProjectIds.add(ws.projectId);
@@ -793,7 +1104,14 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
           if (ws.projectId) remainingArchivedProjectIds.add(ws.projectId);
         }
 
-        for (const projectId of allArchivedProjectIds) {
+        const candidateProjectIds = new Set<string>(allArchivedProjectIds);
+        if (canPruneActive) {
+          for (const projectId of projectMetaById.keys()) {
+            candidateProjectIds.add(projectId);
+          }
+        }
+
+        for (const projectId of candidateProjectIds) {
           if (
             !projectId ||
             projectId.startsWith("cwd:") ||
@@ -803,8 +1121,21 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
           ) {
             continue;
           }
+          if (!allArchivedProjectIds.has(projectId)) {
+            const newlySeen = newlySeenProjectAt.get(projectId);
+            if (newlySeen !== undefined && now - newlySeen < NEW_PROJECT_PRUNE_GRACE_MS) {
+              continue;
+            }
+          }
           if (projectMetaById.has(projectId)) {
-            await daemon.removeProject(projectId).catch(() => {});
+            const removed = await daemon
+              .removeProject(projectId)
+              .then(() => true)
+              .catch(() => false);
+            if (removed) {
+              knownProjectIds.delete(projectId);
+              newlySeenProjectAt.delete(projectId);
+            }
           }
         }
       }
@@ -1156,6 +1487,7 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
     handleUnarchiveAgent,
     handleUnarchiveWorkspaceSessions,
     handleDeleteAgent,
+    handlePruneEmptyWorkspace,
     handleDeleteWorkspace,
     handleDeleteProject,
     handleListArchived,

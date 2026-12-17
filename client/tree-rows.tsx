@@ -1151,7 +1151,7 @@ export const SessionRow = memo(function SessionRow({
   let urgency: RowUrgency = "idle";
   if (agent.attentionReason === "permission") {
     urgency = "permission";
-  } else if (agent.status === "error" || (agent.requiresAttention && agent.attentionReason === "error")) {
+  } else if (agent.status === "error" || agent.attentionReason === "error") {
     urgency = "error";
   } else if (isRunning) {
     urgency = "running";
