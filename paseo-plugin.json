@@ -5,8 +5,8 @@
   "icon": "assets/icon.png",
   "media": [
     "assets/hero.png",
-    "assets/before-after.png",
-    "assets/search-and-sync.png"
+    "assets/search-and-sync.png",
+    "assets/workspace-menu.png"
   ],
   "requirements": {
     "paseo": ">=0.21.5"

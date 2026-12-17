@@ -4,6 +4,8 @@ import {
   deleteAgentRpc,
   deleteProjectRpc,
   deleteWorkspaceRpc,
+  getNewTabMenuRpc,
+  launchTerminalRpc,
   listArchivedRpc,
   renameAgentRpc,
   renameTerminalRpc,
@@ -45,6 +47,8 @@ export default function contribute(server: PluginServerContext) {
   server.handle(deleteWorkspaceRpc, handlers.handleDeleteWorkspace);
   server.handle(deleteProjectRpc, handlers.handleDeleteProject);
   server.handle(searchContentRpc, handlers.handleSearchContent);
+  server.handle(getNewTabMenuRpc, handlers.handleGetNewTabMenu);
+  server.handle(launchTerminalRpc, handlers.handleLaunchTerminal);
 
   server.handle(archivedChangedSub, async (_input, { push, signal }) => {
     const onChange = (rev: number) => {

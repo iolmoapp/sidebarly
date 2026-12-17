@@ -30,6 +30,8 @@ import {
   deleteAgentRpc,
   deleteProjectRpc,
   deleteWorkspaceRpc,
+  getNewTabMenuRpc,
+  launchTerminalRpc,
   listArchivedRpc,
   renameAgentRpc,
   renameTerminalRpc,
@@ -40,6 +42,8 @@ import {
   unarchiveWorkspaceSessionsRpc,
   type ArchivedSessionItem,
   type ArchivedWorkspaceItem,
+  type NewTabMenuItem,
+  type TerminalProfileItem,
 } from "../shared/rpc";
 import type { ManualTabPin, SortMode, WorkspaceManualTabPins } from "../shared/settings";
 import {
@@ -51,7 +55,15 @@ import {
   type ContextMenuState,
   type RenameDialogState,
 } from "./context-menu";
-import { QuickControlsPopover, type QuickControlsAnchor } from "./quick-popover";
+import {
+  FilterPopover,
+  QuickControlsPopover,
+  WorkspaceNewTabPopover,
+  type FilterStatusMode,
+  type FilterTypeMode,
+  type PopoverAnchor,
+  type QuickControlsAnchor,
+} from "./quick-popover";
 import {
   computeSyncedOrder,
   sortTabItemsByRule,
@@ -99,6 +111,9 @@ interface AgentMetaEntry extends SortableTabMeta {
   readonly ref: AgentRef;
   readonly workspaceKey: string;
   readonly parentAgentKey: string | null;
+  readonly provider: string;
+  readonly isRunning: boolean;
+  readonly needsAttention: boolean;
 }
 
 type UnifiedRow =
@@ -240,6 +255,8 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
   const deleteWorkspace = useRpc(deleteWorkspaceRpc);
   const deleteProject = useRpc(deleteProjectRpc);
   const searchContent = useRpc(searchContentRpc);
+  const getNewTabMenu = useRpc(getNewTabMenuRpc);
+  const launchTerminal = useRpc(launchTerminalRpc);
 
   const p = useMemo(() => buildPalette(theme), [theme]);
   const g = useMemo(
@@ -265,7 +282,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
   // Quick controls popover (search scope, include archived, 3-level sort, full settings).
   const [popoverOpen, setPopoverOpen] = useState(false);
   const [popoverAnchor, setPopoverAnchor] = useState<QuickControlsAnchor>({
-    right: 268,
+    left: 24,
     bottom: 90,
   });
   const sortButtonRef = useRef<View | null>(null);
@@ -281,7 +298,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     if (node && typeof node.measureInWindow === "function") {
       node.measureInWindow((x, y, width, height) => {
         if (width > 0 || height > 0) {
-          setPopoverAnchor({ right: x + width, bottom: y + height });
+          setPopoverAnchor({ left: x, bottom: y + height });
         }
         setPopoverOpen(true);
       });
@@ -289,6 +306,81 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
       setPopoverOpen(true);
     }
   }, []);
+
+  // Search-bar filter popover (type, status, harnesses).
+  const [filterType, setFilterType] = useState<FilterTypeMode>("all");
+  const [filterStatus, setFilterStatus] = useState<FilterStatusMode>("all");
+  const [filterProviders, setFilterProviders] = useState<ReadonlySet<string>>(() => new Set());
+  const [filterPopoverOpen, setFilterPopoverOpen] = useState(false);
+  const [filterPopoverAnchor, setFilterPopoverAnchor] = useState<PopoverAnchor>({
+    left: 24,
+    bottom: 90,
+  });
+  const filterButtonRef = useRef<View | null>(null);
+  const hasActiveFilters =
+    filterType !== "all" || filterStatus !== "all" || filterProviders.size > 0;
+
+  const openFilterPopover = useCallback(() => {
+    const node = filterButtonRef.current as
+      | (View & {
+          measureInWindow?(
+            cb: (x: number, y: number, width: number, height: number) => void,
+          ): void;
+        })
+      | null;
+    if (node && typeof node.measureInWindow === "function") {
+      node.measureInWindow((x, y, width, height) => {
+        if (width > 0 || height > 0) {
+          setFilterPopoverAnchor({ left: x, bottom: y + height });
+        }
+        setFilterPopoverOpen(true);
+      });
+    } else {
+      setFilterPopoverOpen(true);
+    }
+  }, []);
+
+  const toggleFilterProvider = useCallback((provider: string) => {
+    setFilterProviders((prev) => {
+      const next = new Set(prev);
+      if (next.has(provider)) next.delete(provider);
+      else next.add(provider);
+      return next;
+    });
+  }, []);
+
+  const clearAllFilters = useCallback(() => {
+    setFilterType("all");
+    setFilterStatus("all");
+    setFilterProviders(new Set());
+  }, []);
+
+  // Active workspace "+" new-tab popover (follows Pills plugin newTabMenu settings).
+  const [newTabMenuTarget, setNewTabMenuTarget] = useState<{
+    readonly wsRef: WorkspaceRef;
+    readonly title: string;
+    readonly directory: string;
+    readonly anchor: PopoverAnchor;
+  } | null>(null);
+
+  const newTabMenuQuery = useQuery({
+    queryKey: ["sidebarly", "new-tab-menu"],
+    queryFn: () => getNewTabMenu({}),
+    staleTime: 10_000,
+    retry: 1,
+  });
+
+  const openWorkspaceNewTabMenu = useCallback(
+    (
+      wsRef: WorkspaceRef,
+      anchor: PopoverAnchor,
+      info: { title: string; directory: string },
+    ) => {
+      setNewTabMenuTarget({ wsRef, title: info.title, directory: info.directory, anchor });
+      void newTabMenuQuery.refetch();
+    },
+    [newTabMenuQuery],
+  );
 
   const openFullSettings = useCallback(() => {
     if (openScreen) {
@@ -519,7 +611,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     return map;
   }, [urgentProjectGroups]);
 
-  // 3. Agents (per-agent sort metadata for unified Tabs ordering with terminals)
+  // 3. Agents (per-agent sort & filter metadata for unified Tabs ordering with terminals)
   const agentMetaGroups = useAgents({
     where: (a) => !a.background && (settings.showClosedSessions || a.status !== "closed"),
     orderBy: ["createdAt", "asc"],
@@ -530,7 +622,13 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
         a.parentAgent?.key ?? "",
         a.createdAt,
         a.lastActivityAt,
-        a.status === "running" || a.status === "initializing" ? "1" : "0",
+        a.status === "running" || a.status === "initializing" || a.backgroundWork.count > 0
+          ? "1"
+          : "0",
+        a.provider || "",
+        a.requiresAttention || a.attentionReason === "permission" || a.attentionReason === "error"
+          ? "1"
+          : "0",
         (a.title?.trim() || "Untitled session").toLowerCase(),
       ].join(KEY_SEP),
     }),
@@ -599,6 +697,8 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
         createdAt = "",
         rawLastActivityAt = "",
         runningFlag = "0",
+        provider = "",
+        attentionFlag = "0",
         sortTitle = "",
       ] = group.title.split(KEY_SEP);
       if (!workspaceKey) continue;
@@ -617,6 +717,9 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
         itemKey: tabItemKeyForAgent(ref.id),
         workspaceKey,
         parentAgentKey: parentRaw || null,
+        provider,
+        isRunning: runningFlag === "1",
+        needsAttention: attentionFlag === "1",
         createdAt,
         lastActivityAt,
         sortTitle,
@@ -650,21 +753,58 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     return { workspaceAgentIndex: byWs, agentWorkspaceKeyByAgentKey: wsByAgent };
   }, [agentMetaGroups, activeAgentLastPromptAt, archivedFetchedAtIso]);
 
-  // Active sessions matching under the current search scope.
-  const matchedActiveAgentKeys = useMemo(() => {
-    if (!isSearching) return null;
+  const availableProviders = useMemo(() => {
     const set = new Set<string>();
-    for (const ref of titleMatchingAgentRefs) set.add(ref.key);
-    if (settings.searchScope === "content" && contentMatchedAgentIds.size > 0) {
-      for (const ws of workspaceAgentIndex.values()) {
-        for (const entry of ws.entries) {
-          if (contentMatchedAgentIds.has(entry.ref.id)) set.add(entry.ref.key);
+    for (const ws of workspaceAgentIndex.values()) {
+      for (const entry of ws.entries) {
+        if (entry.provider) set.add(entry.provider);
+      }
+    }
+    for (const ws of archivedQuery.data?.workspaces ?? []) {
+      for (const s of ws.sessions) {
+        if (s.provider) set.add(s.provider);
+      }
+    }
+    return [...set].sort((a, b) => a.localeCompare(b));
+  }, [workspaceAgentIndex, archivedQuery.data]);
+
+  const isFiltering = isSearching || hasActiveFilters;
+
+  // Active sessions matching under the current search scope + active filters.
+  const matchedActiveAgentKeys = useMemo(() => {
+    if (!isFiltering) return null;
+    if (filterType === "terminals") return new Set<string>();
+
+    let searchSet: Set<string> | null = null;
+    if (isSearching) {
+      searchSet = new Set<string>();
+      for (const ref of titleMatchingAgentRefs) searchSet.add(ref.key);
+      if (settings.searchScope === "content" && contentMatchedAgentIds.size > 0) {
+        for (const ws of workspaceAgentIndex.values()) {
+          for (const entry of ws.entries) {
+            if (contentMatchedAgentIds.has(entry.ref.id)) searchSet.add(entry.ref.key);
+          }
         }
+      }
+    }
+
+    const set = new Set<string>();
+    for (const ws of workspaceAgentIndex.values()) {
+      for (const entry of ws.entries) {
+        if (searchSet !== null && !searchSet.has(entry.ref.key)) continue;
+        if (filterProviders.size > 0 && !filterProviders.has(entry.provider)) continue;
+        if (filterStatus === "running" && !entry.isRunning) continue;
+        if (filterStatus === "attention" && !entry.needsAttention) continue;
+        set.add(entry.ref.key);
       }
     }
     return set;
   }, [
+    isFiltering,
     isSearching,
+    filterType,
+    filterStatus,
+    filterProviders,
     titleMatchingAgentRefs,
     settings.searchScope,
     contentMatchedAgentIds,
@@ -790,6 +930,11 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
         if (item.kind === "session") {
           pushAgentWithChildren(item.agent, 2);
         } else {
+          const allowTerminalsByFilter =
+            filterType !== "sessions" &&
+            (filterType === "terminals" ||
+              (filterStatus === "all" && filterProviders.size === 0));
+          if (!allowTerminalsByFilter) continue;
           if (!isSearching) {
             rows.push({ kind: "terminal", itemKey: item.itemKey, ref: item.term.ref, depth: 2 });
           } else if (settings.searchScope === "content") {
@@ -809,7 +954,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
         syncedKeys,
         rows,
         pins: wsPins,
-        totalCount: isSearching ? rows.length : fullTotal,
+        totalCount: isFiltering ? rows.length : fullTotal,
       };
     },
     [
@@ -819,6 +964,10 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
       settings.sessionSort,
       matchedActiveAgentKeys,
       isSearching,
+      isFiltering,
+      filterType,
+      filterStatus,
+      filterProviders,
       settings.searchScope,
       terminalTitleMatchIds,
       contentMatchedTerminalIds,
@@ -2112,7 +2261,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
   ) => {
     const model = computeWorkspaceTabModel(wsRef.key);
     const hasChildren = model.rows.length > 0;
-    const isCollapsed = !isSearching && collapsedWorkspacesSet.has(wsRef.key);
+    const isCollapsed = !isFiltering && collapsedWorkspacesSet.has(wsRef.key);
     const isThisWorkspaceActive = activeWorkspaceKey === wsRef.key;
     const hasActiveChild =
       isThisWorkspaceActive &&
@@ -2149,6 +2298,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
           onCopyPath={(directory) => copyWithToast(directory, "path")}
           onArchive={(title) => promptArchiveWorkspace(wsRef, title)}
           onDelete={(title) => promptDeleteActiveWorkspace(wsRef, title)}
+          onOpenNewMenu={(anchor, info) => openWorkspaceNewTabMenu(wsRef, anchor, info)}
           onContextMenu={(x, y, info) => openWorkspaceContextMenu(x, y, wsRef, info)}
         />
         {!isCollapsed && hasChildren ? (
@@ -2212,7 +2362,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
 
   // Filter active projects using the exact exclusion rules.
   const visibleProjects = useMemo(() => {
-    if (!isSearching) {
+    if (!isFiltering) {
       return orderedProjects;
     }
     const filtered: { key: string; ref: ProjectRef | null; workspaces: WorkspaceRef[] }[] = [];
@@ -2229,10 +2379,10 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
       }
     }
     return filtered;
-  }, [isSearching, orderedProjects, computeWorkspaceTabModel]);
+  }, [isFiltering, orderedProjects, computeWorkspaceTabModel]);
 
   const showPinned =
-    settings.showPinnedSection && pinnedWorkspaces.length > 0 && !isSearching;
+    settings.showPinnedSection && pinnedWorkspaces.length > 0 && !isFiltering;
   const pinnedCollapsed = collapsedProjectsSet.has(PINNED_SECTION_KEY);
   const showArchivedSection =
     archivedProjects.length > 0 && (!isSearching || settings.searchIncludeArchived);
@@ -2333,6 +2483,45 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
                 color={p.foregroundMuted}
               />
             </Pressable>
+            <View ref={filterButtonRef} collapsable={false} style={{ position: "relative" }}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Filter sidebar"
+                onPress={openFilterPopover}
+                style={({ pressed }) => ({
+                  width: layout.compact ? 30 : 24,
+                  height: layout.compact ? 30 : 24,
+                  borderRadius: 999,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  backgroundColor: pressed
+                    ? p.pressed
+                    : filterPopoverOpen || hasActiveFilters
+                      ? p.activeFill
+                      : "transparent",
+                })}
+              >
+                <Icon
+                  name="Filter"
+                  size={12.5}
+                  color={hasActiveFilters || filterPopoverOpen ? p.accent : p.foregroundMuted}
+                />
+                {hasActiveFilters ? (
+                  <View
+                    pointerEvents="none"
+                    style={{
+                      position: "absolute",
+                      top: 3,
+                      right: 3,
+                      width: 5,
+                      height: 5,
+                      borderRadius: 2.5,
+                      backgroundColor: p.accent,
+                    }}
+                  />
+                ) : null}
+              </Pressable>
+            </View>
             <View ref={sortButtonRef} collapsable={false}>
               <Pressable
                 accessibilityRole="button"
@@ -2780,6 +2969,133 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
         onChangeWorkspaceSort={(workspaceSort) => update((cur) => ({ ...cur, workspaceSort }))}
         onChangeSessionSort={(sessionSort) => update((cur) => ({ ...cur, sessionSort }))}
         onOpenFullSettings={openFullSettings}
+      />
+
+      <FilterPopover
+        open={filterPopoverOpen}
+        anchor={filterPopoverAnchor}
+        compact={layout.compact}
+        hostId={archivedHostId ?? onlineHostIds[0] ?? null}
+        filterType={filterType}
+        filterStatus={filterStatus}
+        filterProviders={filterProviders}
+        availableProviders={availableProviders}
+        hasActiveFilters={hasActiveFilters}
+        p={p}
+        onClose={() => setFilterPopoverOpen(false)}
+        onChangeType={setFilterType}
+        onChangeStatus={setFilterStatus}
+        onToggleProvider={toggleFilterProvider}
+        onClearAll={clearAllFilters}
+      />
+
+      <WorkspaceNewTabPopover
+        open={newTabMenuTarget !== null}
+        anchor={newTabMenuTarget?.anchor ?? { left: 24, bottom: 96 }}
+        workspaceTitle={newTabMenuTarget?.title ?? "Workspace"}
+        hostId={newTabMenuTarget?.wsRef.hostId ?? archivedHostId ?? onlineHostIds[0] ?? ""}
+        compact={layout.compact}
+        items={
+          newTabMenuQuery.data?.items ?? [
+            {
+              id: "tab:agent",
+              label: "Agent",
+              kind: "builtin",
+              panelId: "paseo/agent",
+              shortcut: "⇧⌘A",
+              icon: "SquarePen",
+            },
+            {
+              id: "tab:terminal",
+              label: "Terminal",
+              kind: "builtin",
+              panelId: "paseo/terminal",
+              shortcut: "⇧⌘T",
+              icon: "Terminal",
+            },
+          ]
+        }
+        showHistorySeparator={newTabMenuQuery.data?.showHistorySeparator ?? false}
+        terminalProfiles={newTabMenuQuery.data?.terminalProfiles ?? []}
+        p={p}
+        onClose={() => setNewTabMenuTarget(null)}
+        onSelectItem={(item: NewTabMenuItem) => {
+          const target = newTabMenuTarget;
+          if (!target) return;
+          if (item.id === "tab:archived-agents") {
+            update((cur) => ({ ...cur, archivedSectionCollapsed: false }));
+            return;
+          }
+          if (item.id === "tab:terminal") {
+            if (activeWorkspaceKey !== target.wsRef.key) {
+              navigation.openWorkspace(target.wsRef);
+            }
+            void launchTerminal({
+              hostId: target.wsRef.hostId,
+              workspaceId: target.wsRef.id,
+              directory: target.directory,
+            })
+              .then(({ terminalId }) => {
+                navigation.openTerminal({
+                  kind: "terminal",
+                  hostId: target.wsRef.hostId,
+                  id: terminalId,
+                  key: `${target.wsRef.hostId}:${terminalId}`,
+                });
+                dismiss();
+              })
+              .catch((err) => {
+                toast.error(err instanceof Error ? err.message : "Could not open terminal");
+              });
+            return;
+          }
+          if (item.panelId) {
+            if (activeWorkspaceKey !== target.wsRef.key) {
+              navigation.openWorkspace(target.wsRef);
+            }
+            if (workspaceLayout) {
+              try {
+                workspaceLayout(target.wsRef.id).open(
+                  { panelId: item.panelId },
+                  { intent: "new" },
+                );
+                dismiss();
+                return;
+              } catch {
+                // Fall through if workspace layout is not mounted yet.
+              }
+            }
+            toast.error(`Could not open ${item.label}`);
+          }
+        }}
+        onSelectProfile={(profile: TerminalProfileItem) => {
+          const target = newTabMenuTarget;
+          if (!target) return;
+          if (activeWorkspaceKey !== target.wsRef.key) {
+            navigation.openWorkspace(target.wsRef);
+          }
+          void launchTerminal({
+            hostId: target.wsRef.hostId,
+            workspaceId: target.wsRef.id,
+            directory: target.directory,
+            name: profile.name,
+            command: profile.command,
+            args: profile.args,
+          })
+            .then(({ terminalId }) => {
+              navigation.openTerminal({
+                kind: "terminal",
+                hostId: target.wsRef.hostId,
+                id: terminalId,
+                key: `${target.wsRef.hostId}:${terminalId}`,
+              });
+              dismiss();
+            })
+            .catch((err) => {
+              toast.error(err instanceof Error ? err.message : `Could not launch ${profile.name}`);
+            });
+        }}
+        onEditProfiles={undefined}
       />
 
       <ContextMenuHost

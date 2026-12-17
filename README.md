@@ -14,9 +14,9 @@ True 3-level sidebar tree (`Projects → Workspaces → Tabs`) with bidirectiona
 - **Inline quick controls & standalone Settings screen:** One-click **Collapse all / Expand all** (projects, workspaces, and archive) in the search bar plus a quick popover for search options and 3-level ordering (`Projects`, `Workspaces`, `Tabs`), with **Sidebarly settings…** opening a dedicated standalone settings screen.
 - **Hover actions & irreversible trash can across every level:** Active and archived Projects, Workspaces, and Sessions include confirmed irreversible **Delete** (`Trash2`) alongside **Archive / Unarchive** (with archived project and workspace labels scoped strictly to archived data without affecting active projects or workspaces).
 
-![Before and After](assets/before-after.png)
+![Search Filters & Down-Right Controls](assets/search-and-sync.png)
 
-![Synced Tabs, Manual-Move Pins & Full-Text Search](assets/search-and-sync.png)
+![Workspace + Menu (Pills-Synced) & Archived Tree](assets/workspace-menu.png)
 
 ## Requirements
 

@@ -167,6 +167,54 @@ export const searchContentRpc = defineRpc({
   }),
 });
 
+export const newTabMenuItemSchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  kind: z.enum(["builtin", "plugin", "history"]),
+  panelId: z.string().nullable(),
+  shortcut: z.string().nullable(),
+  icon: z.string(),
+});
+
+export type NewTabMenuItem = z.infer<typeof newTabMenuItemSchema>;
+
+export const terminalProfileItemSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  command: z.string(),
+  args: z.array(z.string()),
+  icon: z.string().nullable(),
+});
+
+export type TerminalProfileItem = z.infer<typeof terminalProfileItemSchema>;
+
+export const getNewTabMenuRpc = defineRpc({
+  name: "sidebarly.new_tab_menu.get",
+  input: z.object({}),
+  output: z.object({
+    items: z.array(newTabMenuItemSchema),
+    showHistorySeparator: z.boolean(),
+    terminalProfiles: z.array(terminalProfileItemSchema),
+    pillsApplied: z.boolean(),
+  }),
+});
+
+export const launchTerminalRpc = defineRpc({
+  name: "sidebarly.workspace.launch_terminal",
+  input: z.object({
+    hostId: z.string(),
+    workspaceId: z.string(),
+    directory: z.string().min(1),
+    name: z.string().optional(),
+    command: z.string().optional(),
+    args: z.array(z.string()).optional(),
+  }),
+  output: z.object({
+    ok: z.literal(true),
+    terminalId: z.string(),
+  }),
+});
+
 export const archivedChangedSub = defineSubscription({
   name: "sidebarly.archived.changed",
   input: z.object({}),

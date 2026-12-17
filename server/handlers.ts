@@ -4,9 +4,13 @@ import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import type {
   ArchivedSessionItem,
   ArchivedWorkspaceItem,
+  NewTabMenuItem,
+  TerminalProfileItem,
   deleteAgentRpc,
   deleteProjectRpc,
   deleteWorkspaceRpc,
+  getNewTabMenuRpc,
+  launchTerminalRpc,
   listArchivedRpc,
   renameAgentRpc,
   renameTerminalRpc,
@@ -928,6 +932,222 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
     return { agentIds, terminalIds };
   }
 
+  async function handleGetNewTabMenu(): Promise<RpcOutput<typeof getNewTabMenuRpc>> {
+    const home = resolvePaseoHome();
+
+    const terminalProfiles: TerminalProfileItem[] = [];
+    const enabledPluginIds = new Set<string>();
+    let hasPluginConfigList = false;
+
+    try {
+      const rawCfg = await readFile(path.join(home, "config.json"), "utf8");
+      const parsed = JSON.parse(rawCfg) as {
+        daemon?: {
+          terminalProfiles?: Array<{
+            id?: unknown;
+            name?: unknown;
+            command?: unknown;
+            args?: unknown;
+            icon?: unknown;
+          }>;
+        };
+        plugins?: Record<string, { enabled?: unknown }>;
+      };
+
+      const rawProfiles = parsed.daemon?.terminalProfiles;
+      if (Array.isArray(rawProfiles)) {
+        for (const prof of rawProfiles) {
+          if (
+            typeof prof.id === "string" &&
+            typeof prof.name === "string" &&
+            typeof prof.command === "string" &&
+            prof.name.trim() &&
+            prof.command.trim()
+          ) {
+            terminalProfiles.push({
+              id: prof.id,
+              name: prof.name.trim(),
+              command: prof.command.trim(),
+              args: Array.isArray(prof.args)
+                ? prof.args.filter((a): a is string => typeof a === "string")
+                : [],
+              icon: typeof prof.icon === "string" && prof.icon.trim() ? prof.icon.trim() : null,
+            });
+          }
+        }
+      }
+
+      if (parsed.plugins && typeof parsed.plugins === "object") {
+        hasPluginConfigList = true;
+        for (const [id, entry] of Object.entries(parsed.plugins)) {
+          if (entry && entry.enabled !== false) {
+            enabledPluginIds.add(id);
+          }
+        }
+      }
+    } catch {
+      // Ignore missing or unreadable config.json.
+    }
+
+    interface PillsNewTabMenuRaw {
+      enabled?: boolean;
+      hideNewByDefault?: boolean;
+      order?: string[];
+      hiddenIds?: string[];
+      knownItems?: Array<{ id?: string; label?: string; source?: string; kind?: string }>;
+    }
+    let pillsMenu: PillsNewTabMenuRaw | null = null;
+    try {
+      const rawPills = await readFile(
+        path.join(home, "plugin-settings", "pills", "pills.json"),
+        "utf8",
+      );
+      const parsed = JSON.parse(rawPills) as {
+        values?: { newTabMenu?: PillsNewTabMenuRaw };
+        newTabMenu?: PillsNewTabMenuRaw;
+      };
+      pillsMenu = parsed.values?.newTabMenu ?? parsed.newTabMenu ?? null;
+    } catch {
+      pillsMenu = null;
+    }
+
+    const pillsActive = Boolean(pillsMenu && pillsMenu.enabled !== false);
+    const hiddenSet = new Set<string>(
+      pillsActive && Array.isArray(pillsMenu?.hiddenIds) ? pillsMenu.hiddenIds : [],
+    );
+    const orderList = pillsActive && Array.isArray(pillsMenu?.order) ? pillsMenu.order : [];
+
+    const catalog: NewTabMenuItem[] = [
+      {
+        id: "tab:agent",
+        label: "Agent",
+        kind: "builtin",
+        panelId: "paseo/agent",
+        shortcut: "⇧⌘A",
+        icon: "SquarePen",
+      },
+      {
+        id: "tab:terminal",
+        label: "Terminal",
+        kind: "builtin",
+        panelId: "paseo/terminal",
+        shortcut: "⇧⌘T",
+        icon: "Terminal",
+      },
+      {
+        id: "tab:browser",
+        label: "Browser",
+        kind: "builtin",
+        panelId: "paseo/browser",
+        shortcut: "⇧⌘B",
+        icon: "Globe",
+      },
+    ];
+
+    const seenIds = new Set(catalog.map((item) => item.id));
+    const knownItems = Array.isArray(pillsMenu?.knownItems) ? pillsMenu.knownItems : [];
+    for (const item of knownItems) {
+      if (typeof item.id !== "string" || !item.id.startsWith("tab:plugin:")) continue;
+      if (seenIds.has(item.id)) continue;
+      const rest = item.id.slice("tab:plugin:".length);
+      const colonIdx = rest.indexOf(":");
+      if (colonIdx <= 0 || colonIdx === rest.length - 1) continue;
+      const pluginId = rest.slice(0, colonIdx);
+      const panelSlug = rest.slice(colonIdx + 1);
+      if (hasPluginConfigList && !enabledPluginIds.has(pluginId)) continue;
+
+      const label =
+        typeof item.label === "string" && item.label.trim() ? item.label.trim() : panelSlug;
+      const icon =
+        panelSlug === "preview"
+          ? "Eye"
+          : panelSlug === "gallery"
+            ? "LayoutGrid"
+            : "PanelsTopLeft";
+
+      seenIds.add(item.id);
+      catalog.push({
+        id: item.id,
+        label,
+        kind: "plugin",
+        panelId: `${pluginId}/${panelSlug}`,
+        shortcut: null,
+        icon,
+      });
+    }
+
+    catalog.push({
+      id: "tab:archived-agents",
+      label: "Archived agents",
+      kind: "history",
+      panelId: null,
+      shortcut: null,
+      icon: "ArchiveRestore",
+    });
+
+    const visible = pillsActive ? catalog.filter((item) => !hiddenSet.has(item.id)) : catalog;
+
+    let ordered = visible;
+    if (pillsActive && orderList.length > 0) {
+      const rank = new Map<string, number>();
+      orderList.forEach((id, idx) => {
+        if (!rank.has(id)) rank.set(id, idx);
+      });
+      ordered = visible
+        .map((item, naturalIndex) => ({
+          item,
+          naturalIndex,
+          orderIndex: rank.get(item.id) ?? Number.MAX_SAFE_INTEGER,
+        }))
+        .sort((a, b) => a.orderIndex - b.orderIndex || a.naturalIndex - b.naturalIndex)
+        .map((entry) => entry.item);
+    }
+
+    let lastLaunchIdx = -1;
+    let firstHistoryIdx = -1;
+    for (let i = 0; i < ordered.length; i += 1) {
+      if (ordered[i]!.kind === "history") {
+        if (firstHistoryIdx === -1) firstHistoryIdx = i;
+      } else {
+        lastLaunchIdx = i;
+      }
+    }
+    const showHistorySeparator =
+      lastLaunchIdx !== -1 && firstHistoryIdx !== -1 && lastLaunchIdx < firstHistoryIdx;
+
+    return {
+      items: ordered,
+      showHistorySeparator,
+      terminalProfiles,
+      pillsApplied: pillsActive,
+    };
+  }
+
+  async function handleLaunchTerminal(
+    input: RpcInput<typeof launchTerminalRpc>,
+  ): Promise<RpcOutput<typeof launchTerminalRpc>> {
+    await verifyOwnHost(input.hostId);
+    const cleanedArgs = (input.args ?? [])
+      .map((arg) => arg.replace(/\{\{\{[^}]*\}\}\}/g, "").trim())
+      .filter((arg) => arg.length > 0);
+
+    const created = await pool.call(
+      (daemon) =>
+        daemon.createTerminal(input.directory, input.name, undefined, {
+          workspaceId: input.workspaceId,
+          ...(input.command ? { command: input.command } : {}),
+          ...(cleanedArgs.length > 0 ? { args: cleanedArgs } : {}),
+        }),
+      20_000,
+    );
+
+    const terminalId = created.terminal?.id;
+    if (!terminalId) {
+      throw new Error(created.error || "Could not create terminal");
+    }
+    return { ok: true, terminalId };
+  }
+
   return {
     handleRenameAgent,
     handleRenameTerminal,
@@ -940,5 +1160,7 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
     handleDeleteProject,
     handleListArchived,
     handleSearchContent,
+    handleGetNewTabMenu,
+    handleLaunchTerminal,
   };
 }

@@ -807,6 +807,7 @@ export const WorkspaceGroupRow = memo(function WorkspaceGroupRow({
   onCopyPath,
   onArchive,
   onDelete,
+  onOpenNewMenu,
   onContextMenu,
 }: {
   workspaceRef: WorkspaceRef;
@@ -826,6 +827,10 @@ export const WorkspaceGroupRow = memo(function WorkspaceGroupRow({
   onCopyPath(directory: string): void;
   onArchive(title: string): void;
   onDelete(title: string): void;
+  onOpenNewMenu?: (
+    anchor: { left: number; bottom: number },
+    info: { title: string; directory: string },
+  ) => void;
   onContextMenu(
     x: number,
     y: number,
@@ -840,6 +845,7 @@ export const WorkspaceGroupRow = memo(function WorkspaceGroupRow({
   const workspace = useWorkspace(workspaceRef);
   const [rowHovered, setRowHovered] = useState(false);
   const [hoveredChild, setHoveredChild] = useState<string | null>(null);
+  const plusBtnRef = useRef<View | null>(null);
 
   if (!workspace) return null;
 
@@ -905,7 +911,7 @@ export const WorkspaceGroupRow = memo(function WorkspaceGroupRow({
           alignItems: "center",
           minHeight: g.rowHeight,
           paddingLeft,
-          paddingRight: 8,
+          paddingRight: 4,
           paddingVertical: g.rowPadY,
           borderRadius: 7,
           borderWidth: 1,
@@ -1048,6 +1054,40 @@ export const WorkspaceGroupRow = memo(function WorkspaceGroupRow({
             </View>
           ) : null}
           {collapsed || isEmpty ? <StatusDot urgency={urgency} p={p} /> : null}
+          {onOpenNewMenu ? (
+            <View ref={plusBtnRef} collapsable={false}>
+              <ActionIconButton
+                icon="Plus"
+                label={`New tab in ${title}`}
+                onPress={() => {
+                  setHoveredChild(null);
+                  const node = plusBtnRef.current as
+                    | (View & {
+                        measureInWindow?(
+                          cb: (x: number, y: number, width: number, height: number) => void,
+                        ): void;
+                      })
+                    | null;
+                  if (node && typeof node.measureInWindow === "function") {
+                    node.measureInWindow((x, y, _w, h) => {
+                      onOpenNewMenu(
+                        { left: x, bottom: y + h },
+                        { title, directory: workspace.directory },
+                      );
+                    });
+                  } else {
+                    onOpenNewMenu(
+                      { left: 24, bottom: 96 },
+                      { title, directory: workspace.directory },
+                    );
+                  }
+                }}
+                onHoverChange={(h) => setChildHover("plus", h)}
+                p={p}
+                size={13}
+              />
+            </View>
+          ) : null}
         </View>
       </Pressable>
     </View>
@@ -1164,7 +1204,7 @@ export const SessionRow = memo(function SessionRow({
           alignItems: "center",
           minHeight: g.rowHeight,
           paddingLeft,
-          paddingRight: 8,
+          paddingRight: 4,
           paddingVertical: g.rowPadY,
           borderRadius: 7,
           borderWidth: 1,
@@ -1336,7 +1376,7 @@ export const TerminalRow = memo(function TerminalRow({
           alignItems: "center",
           minHeight: g.rowHeight,
           paddingLeft,
-          paddingRight: 8,
+          paddingRight: 4,
           paddingVertical: g.rowPadY,
           borderRadius: 7,
           borderWidth: 1,
@@ -1482,7 +1522,7 @@ function ArchivedWorkspaceRowContent({
           alignItems: "center",
           minHeight: g.rowHeight,
           paddingLeft,
-          paddingRight: 8,
+          paddingRight: 4,
           paddingVertical: g.rowPadY,
           borderRadius: 7,
           borderWidth: 1,
@@ -1805,7 +1845,7 @@ export const ArchivedSessionRow = memo(function ArchivedSessionRow({
           alignItems: "center",
           minHeight: g.rowHeight,
           paddingLeft,
-          paddingRight: 8,
+          paddingRight: 4,
           paddingVertical: g.rowPadY,
           borderRadius: 7,
           borderWidth: 1,
