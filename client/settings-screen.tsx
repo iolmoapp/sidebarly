@@ -7,12 +7,7 @@ import {
   type ProjectRef,
 } from "@getpaseo/plugin/client";
 import { Icon, ScrollView, SettingsSwitch, Shortcut, useToast } from "@getpaseo/plugin/client/ui";
-import type {
-  HoverAction,
-  SearchScope,
-  SidebarDensity,
-  SortMode,
-} from "../shared/settings";
+import type { SearchScope, SidebarDensity, SortMode } from "../shared/settings";
 import { FOCUS_SEARCH_ACTION_ID } from "./sidebar-view";
 import { buildPalette, type SidebarPalette } from "./theme";
 import { useSidebarlyPrefs } from "./use-prefs";
@@ -37,16 +32,6 @@ const DENSITY_OPTIONS: readonly { value: SidebarDensity; label: string }[] = [
 const SEARCH_SCOPE_OPTIONS: readonly { value: SearchScope; label: string }[] = [
   { value: "title", label: "Title only" },
   { value: "content", label: "Title + chat & terminals" },
-];
-
-const HOVER_ACTION_META: readonly {
-  id: HoverAction;
-  label: string;
-  icon: string;
-}[] = [
-  { id: "rename", label: "Rename", icon: "Pencil" },
-  { id: "copy-id", label: "Copy ID", icon: "Copy" },
-  { id: "archive", label: "Archive / Close", icon: "Archive" },
 ];
 
 function CardSection({
@@ -317,19 +302,6 @@ export function SidebarlySettingsScreen({ theme, layout }: PluginSurfaceProps) {
     }
   }, [sidebarView, isViewActive, toast]);
 
-  const toggleHoverAction = useCallback(
-    (action: HoverAction) => {
-      update((cur) => {
-        const exists = cur.hoverActions.includes(action);
-        const next = exists
-          ? cur.hoverActions.filter((item) => item !== action)
-          : [...cur.hoverActions, action];
-        return { ...cur, hoverActions: next };
-      });
-    },
-    [update],
-  );
-
   return (
     <ScrollView
       style={{ flex: 1, backgroundColor: p.surface0 }}
@@ -394,65 +366,6 @@ export function SidebarlySettingsScreen({ theme, layout }: PluginSurfaceProps) {
           </View>
         </CardSection>
       ) : null}
-
-      <CardSection
-        title="Hover buttons"
-        right={
-          <Text style={{ color: p.foregroundMuted, fontSize: 12 }}>
-            {settings.hoverActions.length} / {HOVER_ACTION_META.length}
-          </Text>
-        }
-        p={p}
-      >
-        <View style={{ padding: 14, gap: 10 }}>
-          <Text style={{ color: p.foregroundMuted, fontSize: 12 }}>
-            Choose quick buttons shown when hovering a session or terminal row. A clickable pin
-            appears automatically on any tab manually moved in the top bar.
-          </Text>
-          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-            {HOVER_ACTION_META.map((item) => {
-              const selected = settings.hoverActions.includes(item.id);
-              return (
-                <Pressable
-                  key={item.id}
-                  accessibilityRole="button"
-                  onPress={() => toggleHoverAction(item.id)}
-                  style={({ pressed }) => ({
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: 6,
-                    paddingHorizontal: 11,
-                    paddingVertical: 7,
-                    borderRadius: 8,
-                    borderWidth: 1,
-                    borderColor: selected ? p.foreground : p.border,
-                    backgroundColor: selected
-                      ? p.activeFill
-                      : pressed
-                        ? p.pressed
-                        : p.surface0,
-                  })}
-                >
-                  <Icon
-                    name={item.icon}
-                    size={13}
-                    color={selected ? p.foreground : p.foregroundMuted}
-                  />
-                  <Text
-                    style={{
-                      color: selected ? p.foreground : p.foregroundMuted,
-                      fontSize: 12.5,
-                      fontWeight: selected ? "600" : "400",
-                    }}
-                  >
-                    {item.label}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
-        </View>
-      </CardSection>
 
       <CardSection title="Search" p={p}>
         <ToggleRow

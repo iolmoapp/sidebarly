@@ -398,7 +398,13 @@ export function ConfirmActionModal({
               opacity: busy ? 0.6 : pressed ? 0.85 : 1,
             })}
           >
-            <Text style={{ color: "#ffffff", fontSize: 13, fontWeight: "600" }}>
+            <Text
+              style={{
+                color: dialog.danger ? "#ffffff" : p.accentForeground,
+                fontSize: 13,
+                fontWeight: "600",
+              }}
+            >
               {busy ? "Working…" : dialog.confirmLabel}
             </Text>
           </Pressable>

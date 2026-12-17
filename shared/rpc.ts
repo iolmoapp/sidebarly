@@ -21,7 +21,9 @@ export const archivedWorkspaceSchema = z.object({
   projectId: z.string(),
   projectName: z.string(),
   projectRootPath: z.string(),
+  directory: z.string(),
   name: z.string(),
+  rawName: z.string(),
   branch: z.string().nullable(),
   isWorkspaceArchived: z.boolean(),
   archivedAt: z.string().nullable(),
@@ -61,6 +63,16 @@ export const renameTerminalRpc = defineRpc({
   output: z.object({ ok: z.literal(true) }),
 });
 
+export const renameWorkspaceRpc = defineRpc({
+  name: "sidebarly.workspace.rename",
+  input: z.object({
+    hostId: z.string(),
+    workspaceId: z.string(),
+    title: z.string().max(120).nullable(),
+  }),
+  output: z.object({ ok: z.literal(true) }),
+});
+
 export const restoreWorkspaceRpc = defineRpc({
   name: "sidebarly.workspace.restore",
   input: z.object({
@@ -68,6 +80,31 @@ export const restoreWorkspaceRpc = defineRpc({
     workspaceId: z.string(),
   }),
   output: z.object({ ok: z.literal(true) }),
+});
+
+export const unarchiveAgentRpc = defineRpc({
+  name: "sidebarly.agent.unarchive",
+  input: z.object({
+    hostId: z.string(),
+    agentId: z.string(),
+    workspaceId: z.string(),
+    isWorkspaceArchived: z.boolean(),
+  }),
+  output: z.object({ ok: z.literal(true) }),
+});
+
+export const unarchiveWorkspaceSessionsRpc = defineRpc({
+  name: "sidebarly.workspace.unarchive_sessions",
+  input: z.object({
+    hostId: z.string(),
+    workspaceId: z.string(),
+    agentIds: z.array(z.string()).min(1),
+  }),
+  output: z.object({
+    ok: z.literal(true),
+    unarchivedCount: z.number(),
+    failedCount: z.number(),
+  }),
 });
 
 export const searchContentRpc = defineRpc({

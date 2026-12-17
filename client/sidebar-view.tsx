@@ -30,8 +30,11 @@ import {
   listArchivedRpc,
   renameAgentRpc,
   renameTerminalRpc,
+  renameWorkspaceRpc,
   restoreWorkspaceRpc,
   searchContentRpc,
+  unarchiveAgentRpc,
+  unarchiveWorkspaceSessionsRpc,
   type ArchivedSessionItem,
   type ArchivedWorkspaceItem,
 } from "../shared/rpc";
@@ -63,6 +66,7 @@ import {
 } from "./terminal-store";
 import { buildGeometry, buildPalette } from "./theme";
 import {
+  ArchivedProjectHeaderRow,
   ArchivedSessionRow,
   ArchivedWorkspaceRow,
   ProjectHeaderRow,
@@ -118,7 +122,6 @@ interface ArchivedProjectGroup {
   readonly projectId: string;
   readonly projectName: string;
   readonly projectRootPath: string;
-  readonly projectRef: ProjectRef | null;
   readonly createdAt: string;
   readonly lastActivityAt: string;
   readonly workspaces: readonly (ArchivedWorkspaceItem & {
@@ -226,7 +229,10 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
   const listArchived = useRpc(listArchivedRpc);
   const renameAgent = useRpc(renameAgentRpc);
   const renameTerminal = useRpc(renameTerminalRpc);
+  const renameWorkspace = useRpc(renameWorkspaceRpc);
   const restoreWorkspace = useRpc(restoreWorkspaceRpc);
+  const unarchiveAgent = useRpc(unarchiveAgentRpc);
+  const unarchiveWorkspaceSessions = useRpc(unarchiveWorkspaceSessionsRpc);
   const searchContent = useRpc(searchContentRpc);
 
   const p = useMemo(() => buildPalette(theme), [theme]);
@@ -422,11 +428,6 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
 
   // 1. Projects
   const allProjectRefs = useProjects({ orderBy: ["displayName", "asc"] });
-  const projectRefById = useMemo(() => {
-    const map = new Map<string, ProjectRef>();
-    for (const ref of allProjectRefs) map.set(ref.id, ref);
-    return map;
-  }, [allProjectRefs]);
 
   // 2. Workspaces (grouped by project, sorted per user preference)
   const workspaceComparator = useCallback(
@@ -456,6 +457,18 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     orderBy: workspaceComparator,
     groupBy: (ws) => ws.project?.key ?? UNGROUPED_PROJECT_KEY,
   });
+
+  const { activeWorkspaceRefById, projectKeyByWorkspaceKey } = useMemo(() => {
+    const byId = new Map<string, WorkspaceRef>();
+    const projByWs = new Map<string, string>();
+    for (const group of workspaceGroups) {
+      for (const wsRef of group.items) {
+        byId.set(wsRef.id, wsRef);
+        projByWs.set(wsRef.key, group.key);
+      }
+    }
+    return { activeWorkspaceRefById: byId, projectKeyByWorkspaceKey: projByWs };
+  }, [workspaceGroups]);
 
   const projectCreatedGroups = useWorkspaces({
     where: (ws) => !ws.background,
@@ -526,8 +539,36 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     },
   });
 
+  // Top status section: working (blue dot) first, then finished (green dot, most recent first).
+  const workingAgentRefs = useAgents({
+    where: (a) =>
+      !a.background &&
+      a.attentionReason !== "permission" &&
+      a.attentionReason !== "error" &&
+      a.status !== "error" &&
+      (a.status === "running" || a.status === "initializing" || a.backgroundWork.count > 0),
+    orderBy: ["lastActivityAt", "desc"],
+  });
+
+  const finishedAgentRefs = useAgents({
+    where: (a) =>
+      !a.background &&
+      a.status !== "running" &&
+      a.status !== "initializing" &&
+      a.backgroundWork.count === 0 &&
+      a.status !== "error" &&
+      a.requiresAttention &&
+      a.attentionReason !== "permission" &&
+      a.attentionReason !== "error",
+    orderBy: (a, b) => {
+      const aTime = a.lastActivityAt >= a.updatedAt ? a.lastActivityAt : a.updatedAt;
+      const bTime = b.lastActivityAt >= b.updatedAt ? b.lastActivityAt : b.updatedAt;
+      return bTime.localeCompare(aTime);
+    },
+  });
+
   // Index per-workspace agent entries + parent relationships.
-  const workspaceAgentIndex = useMemo(() => {
+  const { workspaceAgentIndex, agentWorkspaceKeyByAgentKey } = useMemo(() => {
     const byWs = new Map<
       string,
       {
@@ -537,6 +578,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
         childrenByParentKey: Map<string, AgentMetaEntry[]>;
       }
     >();
+    const wsByAgent = new Map<string, string>();
 
     for (const group of agentMetaGroups) {
       const ref = group.items[0];
@@ -550,6 +592,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
       ] = group.title.split(KEY_SEP);
       if (!workspaceKey) continue;
 
+      wsByAgent.set(ref.key, workspaceKey);
       const entry: AgentMetaEntry = {
         ref,
         itemKey: tabItemKeyForAgent(ref.id),
@@ -585,7 +628,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
       }
     }
 
-    return byWs;
+    return { workspaceAgentIndex: byWs, agentWorkspaceKeyByAgentKey: wsByAgent };
   }, [agentMetaGroups]);
 
   // Active sessions matching under the current search scope.
@@ -607,6 +650,34 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     settings.searchScope,
     contentMatchedAgentIds,
     workspaceAgentIndex,
+  ]);
+
+  const topStatusSessions = useMemo(() => {
+    const out: {
+      readonly ref: AgentRef;
+      readonly workspaceKey: string;
+      readonly projectKey: string | null;
+    }[] = [];
+    const seen = new Set<string>();
+    const append = (refs: readonly AgentRef[]) => {
+      for (const ref of refs) {
+        if (seen.has(ref.key)) continue;
+        if (matchedActiveAgentKeys !== null && !matchedActiveAgentKeys.has(ref.key)) continue;
+        seen.add(ref.key);
+        const wsKey = agentWorkspaceKeyByAgentKey.get(ref.key) ?? "";
+        const projectKey = wsKey ? (projectKeyByWorkspaceKey.get(wsKey) ?? null) : null;
+        out.push({ ref, workspaceKey: wsKey, projectKey });
+      }
+    };
+    append(workingAgentRefs);
+    append(finishedAgentRefs);
+    return out;
+  }, [
+    workingAgentRefs,
+    finishedAgentRefs,
+    matchedActiveAgentKeys,
+    agentWorkspaceKeyByAgentKey,
+    projectKeyByWorkspaceKey,
   ]);
 
   // Compute unified top-level Tabs (sessions + terminals) rule order & synced order for any workspace.
@@ -966,7 +1037,6 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
         projectId: proj.projectId,
         projectName: proj.projectName,
         projectRootPath: proj.projectRootPath,
-        projectRef: projectRefById.get(proj.projectId) ?? null,
         createdAt,
         lastActivityAt,
         workspaces: sortedWorkspaces,
@@ -994,7 +1064,6 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     settings.sessionSort,
     queryWords,
     contentMatchedAgentIds,
-    projectRefById,
   ]);
 
   const totalArchivedSessionCount = useMemo(() => {
@@ -1147,38 +1216,85 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     [toast],
   );
 
-  const createAndFocusTerminal = useCallback(
-    async (wsRef: WorkspaceRef) => {
-      try {
-        const handle = await paseo.workspaces.ref(wsRef).terminals.create();
-        update((cur) =>
-          cur.collapsedWorkspaces.includes(wsRef.key)
-            ? {
-                ...cur,
-                collapsedWorkspaces: cur.collapsedWorkspaces.filter((k) => k !== wsRef.key),
-              }
-            : cur,
-        );
-        const switching = activeWorkspaceKey !== wsRef.key;
-        if (switching) navigation.openWorkspace(wsRef);
-        if (workspaceLayout) {
-          try {
-            workspaceLayout(wsRef.id).open({
-              panelId: "paseo/terminal",
-              params: { terminalId: handle.id },
-            });
-            if (!switching) dismiss();
-            return;
-          } catch {
-            // Fall through when layout store isn't hydrated yet.
-          }
-        }
-        if (!switching) navigation.openWorkspace(wsRef);
-      } catch (err) {
-        toast.error(err instanceof Error ? err.message : "Could not open terminal");
+  const openTopStatusSession = useCallback(
+    (entry: {
+      readonly ref: AgentRef;
+      readonly workspaceKey: string;
+      readonly projectKey: string | null;
+    }) => {
+      if (entry.workspaceKey || entry.projectKey) {
+        update((cur) => {
+          const needExpandProj =
+            entry.projectKey !== null && cur.collapsedProjects.includes(entry.projectKey);
+          const needExpandWs =
+            entry.workspaceKey.length > 0 && cur.collapsedWorkspaces.includes(entry.workspaceKey);
+          if (!needExpandProj && !needExpandWs) return cur;
+          return {
+            ...cur,
+            collapsedProjects: needExpandProj
+              ? cur.collapsedProjects.filter((k) => k !== entry.projectKey)
+              : cur.collapsedProjects,
+            collapsedWorkspaces: needExpandWs
+              ? cur.collapsedWorkspaces.filter((k) => k !== entry.workspaceKey)
+              : cur.collapsedWorkspaces,
+          };
+        });
       }
+      navigation.openAgent(entry.ref);
     },
-    [paseo, update, activeWorkspaceKey, navigation, workspaceLayout, dismiss, toast],
+    [update, navigation],
+  );
+
+  const togglePinWorkspace = useCallback(
+    (wsRef: WorkspaceRef, currentlyPinned: boolean) => {
+      void paseo.workspaces
+        .ref(wsRef)
+        .setPinned(!currentlyPinned)
+        .catch(() => toast.error("Could not update pin"));
+    },
+    [paseo, toast],
+  );
+
+  const promptRenameActiveWorkspace = useCallback(
+    (wsRef: WorkspaceRef, info: { title: string; name: string }) => {
+      setRenameDialog({
+        modalTitle: "Rename workspace",
+        currentName: info.title,
+        placeholder: info.name,
+        hint: `Leave blank to restore the default name (${info.name}).`,
+        allowEmpty: true,
+        onSave: async (nextTitle) => {
+          try {
+            await paseo.workspaces.ref(wsRef).setTitle(nextTitle);
+            invalidateArchived();
+          } catch (err) {
+            toast.error(err instanceof Error ? err.message : "Could not rename workspace");
+            throw err;
+          }
+        },
+      });
+    },
+    [paseo, invalidateArchived, toast],
+  );
+
+  const promptArchiveWorkspace = useCallback(
+    (wsRef: WorkspaceRef, title: string) => {
+      setConfirmDialog({
+        title: "Archive workspace",
+        body: `Archive "${title}" and its open sessions?`,
+        confirmLabel: "Archive",
+        danger: true,
+        onConfirm: async () => {
+          try {
+            await paseo.workspaces.ref(wsRef).archive();
+            invalidateArchived();
+          } catch (err) {
+            toast.error(err instanceof Error ? err.message : "Could not archive workspace");
+          }
+        },
+      });
+    },
+    [paseo, invalidateArchived, toast],
   );
 
   const killTerminal = useCallback(
@@ -1308,12 +1424,128 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
       try {
         await restoreWorkspace({ hostId: archivedHostId, workspaceId: wsId });
         invalidateArchived();
-        toast.show(`Restored ${name}`);
+        toast.show(`Unarchived workspace ${name}`);
       } catch (err) {
-        toast.error(err instanceof Error ? err.message : "Could not restore workspace");
+        toast.error(err instanceof Error ? err.message : "Could not unarchive workspace");
       }
     },
     [archivedHostId, restoreWorkspace, invalidateArchived, toast],
+  );
+
+  const runUnarchiveWorkspaceSessions = useCallback(
+    async (ws: ArchivedWorkspaceItem, displayName: string) => {
+      if (!archivedHostId) return;
+      const agentIds = ws.sessions.map((s) => s.id);
+      if (agentIds.length === 0) return;
+      try {
+        const res = await unarchiveWorkspaceSessions({
+          hostId: archivedHostId,
+          workspaceId: ws.workspaceId,
+          agentIds,
+        });
+        invalidateArchived();
+        if (res.failedCount > 0) {
+          toast.show(
+            `Unarchived ${res.unarchivedCount} in ${displayName} (${res.failedCount} failed)`,
+          );
+        } else {
+          toast.show(
+            `Unarchived ${res.unarchivedCount} ${res.unarchivedCount === 1 ? "session" : "sessions"} in ${displayName}`,
+          );
+        }
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "Could not unarchive sessions");
+      }
+    },
+    [archivedHostId, unarchiveWorkspaceSessions, invalidateArchived, toast],
+  );
+
+  const handleUnarchiveWorkspace = useCallback(
+    (ws: ArchivedWorkspaceItem, displayName: string) => {
+      if (ws.isWorkspaceArchived) {
+        void handleRestoreWorkspace(ws.workspaceId, displayName);
+        return;
+      }
+      const count = ws.sessions.length;
+      if (count === 0) return;
+      if (count > 5) {
+        setConfirmDialog({
+          title: "Unarchive sessions",
+          body: `Unarchive all ${count} archived sessions in "${displayName}"?`,
+          confirmLabel: "Unarchive all",
+          danger: false,
+          onConfirm: () => runUnarchiveWorkspaceSessions(ws, displayName),
+        });
+      } else {
+        void runUnarchiveWorkspaceSessions(ws, displayName);
+      }
+    },
+    [handleRestoreWorkspace, runUnarchiveWorkspaceSessions],
+  );
+
+  const handleUnarchiveSession = useCallback(
+    async (ws: ArchivedWorkspaceItem, session: ArchivedSessionItem) => {
+      if (!archivedHostId) return;
+      const title = session.title?.trim() || "Untitled session";
+      try {
+        await unarchiveAgent({
+          hostId: archivedHostId,
+          agentId: session.id,
+          workspaceId: ws.workspaceId,
+          isWorkspaceArchived: ws.isWorkspaceArchived,
+        });
+        invalidateArchived();
+        toast.show(
+          ws.isWorkspaceArchived
+            ? `Unarchived ${title} and workspace ${ws.name}`
+            : `Unarchived ${title}`,
+        );
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "Could not unarchive session");
+      }
+    },
+    [archivedHostId, unarchiveAgent, invalidateArchived, toast],
+  );
+
+  const promptRenameArchivedWorkspace = useCallback(
+    (ws: ArchivedWorkspaceItem, info: { title: string; rawName: string }) => {
+      const liveRef = !ws.isWorkspaceArchived
+        ? (activeWorkspaceRefById.get(ws.workspaceId) ?? null)
+        : null;
+      if (liveRef) {
+        promptRenameActiveWorkspace(liveRef, { title: info.title, name: info.rawName });
+        return;
+      }
+      if (!archivedHostId) return;
+      setRenameDialog({
+        modalTitle: "Rename workspace",
+        currentName: info.title,
+        placeholder: info.rawName,
+        hint: `Leave blank to restore the default name (${info.rawName}).`,
+        allowEmpty: true,
+        onSave: async (nextTitle) => {
+          try {
+            await renameWorkspace({
+              hostId: archivedHostId,
+              workspaceId: ws.workspaceId,
+              title: nextTitle,
+            });
+            invalidateArchived();
+          } catch (err) {
+            toast.error(err instanceof Error ? err.message : "Could not rename workspace");
+            throw err;
+          }
+        },
+      });
+    },
+    [
+      activeWorkspaceRefById,
+      promptRenameActiveWorkspace,
+      archivedHostId,
+      renameWorkspace,
+      invalidateArchived,
+      toast,
+    ],
   );
 
   const openProjectContextMenu = useCallback(
@@ -1392,49 +1624,16 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     ) => {
       const items: ContextMenuItem[] = [
         {
-          id: "open-workspace",
-          label: "Open workspace",
-          icon: "ArrowUpRight",
-          onPress: () => navigation.openWorkspace(wsRef),
-        },
-        {
-          id: "new-terminal",
-          label: "New terminal",
-          icon: "SquareTerminal",
-          onPress: () => void createAndFocusTerminal(wsRef),
-        },
-        {
           id: "pin-workspace",
           label: info.pinned ? "Unpin workspace" : "Pin workspace",
           icon: info.pinned ? "PinOff" : "Pin",
-          separatorBefore: true,
-          onPress: () => {
-            void paseo.workspaces
-              .ref(wsRef)
-              .setPinned(!info.pinned)
-              .catch(() => toast.error("Could not update pin"));
-          },
+          onPress: () => togglePinWorkspace(wsRef, info.pinned),
         },
         {
           id: "rename-workspace",
           label: "Rename workspace…",
           icon: "Pencil",
-          onPress: () =>
-            setRenameDialog({
-              modalTitle: "Rename workspace",
-              currentName: info.title,
-              placeholder: info.name,
-              hint: `Leave blank to restore the default name (${info.name}).`,
-              allowEmpty: true,
-              onSave: async (nextTitle) => {
-                try {
-                  await paseo.workspaces.ref(wsRef).setTitle(nextTitle);
-                } catch (err) {
-                  toast.error(err instanceof Error ? err.message : "Could not rename workspace");
-                  throw err;
-                }
-              },
-            }),
+          onPress: () => promptRenameActiveWorkspace(wsRef, info),
         },
         {
           id: "copy-dir",
@@ -1448,28 +1647,12 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
           icon: "Archive",
           danger: true,
           separatorBefore: true,
-          onPress: () =>
-            setConfirmDialog({
-              title: "Archive workspace",
-              body: `Archive "${info.title}" and its open sessions?`,
-              confirmLabel: "Archive",
-              danger: true,
-              onConfirm: async () => {
-                try {
-                  await paseo.workspaces.ref(wsRef).archive();
-                  invalidateArchived();
-                } catch (err) {
-                  toast.error(
-                    err instanceof Error ? err.message : "Could not archive workspace",
-                  );
-                }
-              },
-            }),
+          onPress: () => promptArchiveWorkspace(wsRef, info.title),
         },
       ];
       setMenu({ title: info.title, subtitle: info.directory, x, y, items });
     },
-    [navigation, createAndFocusTerminal, paseo, toast, copyWithToast, invalidateArchived],
+    [togglePinWorkspace, promptRenameActiveWorkspace, copyWithToast, promptArchiveWorkspace],
   );
 
   const openSessionContextMenu = useCallback(
@@ -1568,7 +1751,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
         {
           id: "close-terminal",
           label: `Close ${kind}`,
-          icon: "Archive",
+          icon: "Trash2",
           danger: true,
           separatorBefore: true,
           onPress: () => void killTerminal(wsKey, termRef),
@@ -1580,30 +1763,63 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
   );
 
   const openArchivedWorkspaceContextMenu = useCallback(
-    (x: number, y: number, ws: ArchivedWorkspaceItem) => {
+    (
+      x: number,
+      y: number,
+      ws: ArchivedWorkspaceItem,
+      info: { title: string; rawName: string; directory: string; pinned: boolean },
+    ) => {
+      const liveRef = !ws.isWorkspaceArchived
+        ? (activeWorkspaceRefById.get(ws.workspaceId) ?? null)
+        : null;
       const items: ContextMenuItem[] = [];
-      if (ws.isWorkspaceArchived) {
+      if (liveRef) {
         items.push({
-          id: "restore-workspace",
-          label: "Restore workspace",
-          icon: "RotateCcw",
-          onPress: () => void handleRestoreWorkspace(ws.workspaceId, ws.name),
+          id: "pin-workspace",
+          label: info.pinned ? "Unpin workspace" : "Pin workspace",
+          icon: info.pinned ? "PinOff" : "Pin",
+          onPress: () => togglePinWorkspace(liveRef, info.pinned),
         });
       }
-      if (ws.projectRootPath) {
+      items.push({
+        id: "rename-workspace",
+        label: "Rename workspace…",
+        icon: "Pencil",
+        onPress: () =>
+          promptRenameArchivedWorkspace(ws, { title: info.title, rawName: info.rawName }),
+      });
+      if (info.directory) {
         items.push({
           id: "copy-path",
-          label: "Copy project path",
+          label: "Copy path",
           icon: "Copy",
-          separatorBefore: items.length > 0,
-          onPress: () => copyWithToast(ws.projectRootPath, "path"),
+          onPress: () => copyWithToast(info.directory, "path"),
         });
       }
-      if (items.length > 0) {
-        setMenu({ title: ws.name, subtitle: ws.projectName, x, y, items });
+      if (ws.isWorkspaceArchived || ws.sessions.length > 0) {
+        items.push({
+          id: "unarchive-workspace",
+          label: ws.isWorkspaceArchived ? "Unarchive workspace" : "Unarchive all sessions",
+          icon: "ArchiveRestore",
+          separatorBefore: true,
+          onPress: () => handleUnarchiveWorkspace(ws, info.title),
+        });
       }
+      setMenu({
+        title: info.title,
+        subtitle: info.directory || ws.projectName,
+        x,
+        y,
+        items,
+      });
     },
-    [handleRestoreWorkspace, copyWithToast],
+    [
+      activeWorkspaceRefById,
+      togglePinWorkspace,
+      promptRenameArchivedWorkspace,
+      copyWithToast,
+      handleUnarchiveWorkspace,
+    ],
   );
 
   const openArchivedSessionContextMenu = useCallback(
@@ -1631,10 +1847,23 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
           icon: "Copy",
           onPress: () => copyWithToast(session.id, "agent ID"),
         },
+        {
+          id: "unarchive-archived",
+          label: "Unarchive session",
+          icon: "ArchiveRestore",
+          separatorBefore: true,
+          onPress: () => void handleUnarchiveSession(ws, session),
+        },
       ];
       setMenu({ title, x, y, items });
     },
-    [openArchivedSession, archivedHostId, promptRenameSession, copyWithToast],
+    [
+      openArchivedSession,
+      archivedHostId,
+      promptRenameSession,
+      copyWithToast,
+      handleUnarchiveSession,
+    ],
   );
 
   // Reusable renderer for one Active Workspace + its unified synced Tabs (Sessions & Terminals).
@@ -1666,6 +1895,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
           showProjectTag={options.showProjectTag}
           showBranchBadges={settings.showBranchBadges}
           showDiffStats={settings.showDiffStats}
+          compact={layout.compact}
           g={g}
           p={p}
           onPress={() => {
@@ -1675,6 +1905,10 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
               toggleWorkspace(wsRef.key);
             }
           }}
+          onTogglePin={(pinned) => togglePinWorkspace(wsRef, pinned)}
+          onRename={(info) => promptRenameActiveWorkspace(wsRef, info)}
+          onCopyPath={(directory) => copyWithToast(directory, "path")}
+          onArchive={(title) => promptArchiveWorkspace(wsRef, title)}
           onContextMenu={(x, y, info) => openWorkspaceContextMenu(x, y, wsRef, info)}
         />
         {!isCollapsed && hasChildren ? (
@@ -1689,7 +1923,6 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
                     depth={row.depth}
                     isActive={activeAgentKey === row.ref.key}
                     isManualPinned={row.canManualPin && isManualPinned}
-                    hoverActions={settings.hoverActions}
                     dimClosedSessions={settings.dimClosedSessions}
                     compact={layout.compact}
                     g={g}
@@ -1714,7 +1947,6 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
                   depth={row.depth}
                   isActive={isThisWorkspaceActive && activeTerminalId === row.ref.id}
                   isManualPinned={isManualPinned}
-                  hoverActions={settings.hoverActions}
                   compact={layout.compact}
                   g={g}
                   p={p}
@@ -1764,7 +1996,8 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
   const showArchivedSection =
     archivedProjects.length > 0 && (!isSearching || settings.searchIncludeArchived);
   const archivedCollapsed = !isSearching && settings.archivedSectionCollapsed;
-  const hasNoResults = visibleProjects.length === 0 && !showArchivedSection;
+  const hasNoResults =
+    topStatusSessions.length === 0 && visibleProjects.length === 0 && !showArchivedSection;
 
   return (
     <View style={{ flex: 1, backgroundColor: p.surface0 }}>
@@ -1897,6 +2130,41 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
         }}
         keyboardShouldPersistTaps="handled"
       >
+        {topStatusSessions.length > 0 ? (
+          <View style={{ gap: g.rowGap }}>
+            {topStatusSessions.map((entry) => (
+              <SessionRow
+                key={`status:${entry.ref.key}`}
+                agentRef={entry.ref}
+                depth={0}
+                isActive={activeAgentKey === entry.ref.key}
+                isManualPinned={false}
+                dimClosedSessions={settings.dimClosedSessions}
+                compact={layout.compact}
+                g={g}
+                p={p}
+                onPress={() => openTopStatusSession(entry)}
+                onRename={(title) => promptRenameSession(entry.ref.hostId, entry.ref.id, title)}
+                onCopyId={(id) => copyWithToast(id, "agent ID")}
+                onArchive={(info) => promptArchiveSession(entry.workspaceKey, entry.ref, info)}
+                onContextMenu={(x, y, info) =>
+                  openSessionContextMenu(x, y, entry.workspaceKey, entry.ref, info)
+                }
+              />
+            ))}
+            {showPinned || visibleProjects.length > 0 || showArchivedSection ? (
+              <View
+                style={{
+                  height: 1,
+                  backgroundColor: p.border,
+                  marginHorizontal: 10,
+                  marginTop: Math.max(4, g.projectGap),
+                }}
+              />
+            ) : null}
+          </View>
+        ) : null}
+
         {showPinned ? (
           <View style={{ gap: g.rowGap }}>
             <SectionHeaderRow
@@ -2043,31 +2311,14 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
                     !isSearching && collapsedArchivedProjectsSet.has(proj.projectId);
                   return (
                     <View key={`arch-proj:${proj.projectId}`} style={{ gap: g.rowGap }}>
-                      {proj.projectRef ? (
-                        <ProjectHeaderRow
-                          projectRef={proj.projectRef}
-                          hostLabel={null}
-                          collapsed={projCollapsed}
-                          collapsedUrgency="none"
-                          workspaceCount={proj.workspaces.length}
-                          muted
-                          g={g}
-                          p={p}
-                          onToggle={() => toggleArchivedProject(proj.projectId)}
-                        />
-                      ) : (
-                        <SectionHeaderRow
-                          title={proj.projectName}
-                          icon="Folder"
-                          collapsed={projCollapsed}
-                          collapsedUrgency="none"
-                          count={proj.workspaces.length}
-                          muted
-                          g={g}
-                          p={p}
-                          onToggle={() => toggleArchivedProject(proj.projectId)}
-                        />
-                      )}
+                      <ArchivedProjectHeaderRow
+                        title={proj.projectName}
+                        collapsed={projCollapsed}
+                        workspaceCount={proj.workspaces.length}
+                        g={g}
+                        p={p}
+                        onToggle={() => toggleArchivedProject(proj.projectId)}
+                      />
 
                       {!projCollapsed ? (
                         <View
@@ -2086,16 +2337,23 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
                               ? ws.visibleSessions
                               : ws.visibleSessions.slice(0, ARCHIVED_WS_PAGE_SIZE);
                             const hiddenCount = ws.visibleSessions.length - displayed.length;
+                            const liveActiveWsRef = !ws.isWorkspaceArchived
+                              ? (activeWorkspaceRefById.get(ws.workspaceId) ?? null)
+                              : null;
 
                             return (
                               <View key={`arch-ws:${ws.workspaceId}`} style={{ gap: g.rowGap }}>
                                 <ArchivedWorkspaceRow
+                                  activeWorkspaceRef={liveActiveWsRef}
                                   name={ws.name}
+                                  rawName={ws.rawName}
+                                  directory={ws.directory || ws.projectRootPath}
                                   branch={ws.branch}
                                   isWorkspaceArchived={ws.isWorkspaceArchived}
                                   collapsed={wsCollapsed}
                                   childCount={ws.visibleSessions.length}
                                   showBranchBadges={settings.showBranchBadges}
+                                  compact={layout.compact}
                                   g={g}
                                   p={p}
                                   onPress={() => {
@@ -2105,8 +2363,18 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
                                       toggleArchivedWorkspace(ws.workspaceId);
                                     }
                                   }}
-                                  onContextMenu={(x, y) =>
-                                    openArchivedWorkspaceContextMenu(x, y, ws)
+                                  onTogglePin={
+                                    liveActiveWsRef
+                                      ? (pinned) => togglePinWorkspace(liveActiveWsRef, pinned)
+                                      : undefined
+                                  }
+                                  onRename={(info) => promptRenameArchivedWorkspace(ws, info)}
+                                  onCopyPath={(dir) => copyWithToast(dir, "path")}
+                                  onUnarchive={(displayName) =>
+                                    handleUnarchiveWorkspace(ws, displayName)
+                                  }
+                                  onContextMenu={(x, y, info) =>
+                                    openArchivedWorkspaceContextMenu(x, y, ws, info)
                                   }
                                 />
                                 {!wsCollapsed && displayed.length > 0 ? (
@@ -2118,13 +2386,11 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
                                       return (
                                         <ArchivedSessionRow
                                           key={`arch-s:${s.id}`}
-                                          agentId={s.id}
                                           hostId={archivedHostId}
                                           provider={s.provider}
                                           title={title}
                                           depth={entry.depth}
                                           isActive={isAct}
-                                          hoverActions={settings.hoverActions}
                                           compact={layout.compact}
                                           g={g}
                                           p={p}
@@ -2135,6 +2401,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
                                             }
                                           }}
                                           onCopyId={() => copyWithToast(s.id, "agent ID")}
+                                          onUnarchive={() => void handleUnarchiveSession(ws, s)}
                                           onContextMenu={(x, y) =>
                                             openArchivedSessionContextMenu(x, y, ws, s)
                                           }

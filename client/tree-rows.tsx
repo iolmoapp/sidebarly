@@ -12,7 +12,6 @@ import {
 } from "@getpaseo/plugin/client";
 import type { WorkspaceIndicator } from "@getpaseo/plugin";
 import { Icon, ProjectIcon, ProviderIcon } from "@getpaseo/plugin/client/ui";
-import type { HoverAction } from "../shared/settings";
 import type { SidebarGeometry, SidebarPalette } from "./theme";
 import { webContextMenuProps } from "./web";
 
@@ -73,7 +72,7 @@ export function StatusDot({
 }) {
   if (urgency === "none") return null;
 
-  if (urgency === "running") {
+  if (urgency === "running" || urgency === "waiting") {
     return (
       <View
         style={{
@@ -101,21 +100,20 @@ export function StatusDot({
     return (
       <View
         style={{
-          width: 12,
-          height: 12,
-          borderRadius: 6,
+          width: 14,
+          height: 14,
+          borderRadius: 7,
           alignItems: "center",
           justifyContent: "center",
-          borderWidth: 1.5,
-          borderColor: p.accent,
+          backgroundColor: p.isDark ? "rgba(63,195,128,0.22)" : "rgba(34,160,96,0.18)",
         }}
       >
         <View
           style={{
-            width: 5,
-            height: 5,
-            borderRadius: 2.5,
-            backgroundColor: p.accent,
+            width: 7,
+            height: 7,
+            borderRadius: 3.5,
+            backgroundColor: p.statusSuccess,
           }}
         />
       </View>
@@ -130,9 +128,6 @@ export function StatusDot({
   } else if (urgency === "error") {
     color = p.statusDanger;
     size = 7;
-  } else if (urgency === "waiting") {
-    color = p.statusWarning;
-    size = 6;
   } else if (urgency === "closed") {
     color = p.dotClosed;
     size = 5;
@@ -299,29 +294,29 @@ function ManualPinButton({
 }
 
 function RowHoverButtons({
-  actions,
   itemLabel,
   onRename,
   onCopyId,
   onArchive,
   onButtonHoverChange,
   archiveLabel,
+  archiveIcon = "Archive",
+  archiveDanger = true,
   p,
 }: {
-  actions: readonly HoverAction[];
   itemLabel: string;
   onRename?: () => void;
   onCopyId?: () => void;
   onArchive?: () => void;
   onButtonHoverChange?: (id: string, hovered: boolean) => void;
   archiveLabel?: string;
+  archiveIcon?: string;
+  archiveDanger?: boolean;
   p: SidebarPalette;
 }) {
-  if (actions.length === 0) return null;
-  const has = (a: HoverAction) => actions.includes(a);
   return (
     <View style={{ flexDirection: "row", alignItems: "center", gap: 1 }}>
-      {has("rename") && onRename ? (
+      {onRename ? (
         <ActionIconButton
           icon="Pencil"
           label={`Rename ${itemLabel}`}
@@ -333,7 +328,7 @@ function RowHoverButtons({
           size={12.5}
         />
       ) : null}
-      {has("copy-id") && onCopyId ? (
+      {onCopyId ? (
         <ActionIconButton
           icon="Copy"
           label={`Copy ID of ${itemLabel}`}
@@ -345,9 +340,9 @@ function RowHoverButtons({
           size={12.5}
         />
       ) : null}
-      {has("archive") && onArchive ? (
+      {onArchive ? (
         <ActionIconButton
-          icon="Archive"
+          icon={archiveIcon}
           label={archiveLabel ?? `Archive ${itemLabel}`}
           onPress={onArchive}
           onHoverChange={
@@ -355,7 +350,80 @@ function RowHoverButtons({
           }
           p={p}
           size={12.5}
-          danger
+          danger={archiveDanger}
+        />
+      ) : null}
+    </View>
+  );
+}
+
+function WorkspaceHoverButtons({
+  itemLabel,
+  isPinned = false,
+  onTogglePin,
+  onRename,
+  onCopyPath,
+  onArchiveOrRestore,
+  archiveIcon,
+  archiveLabel,
+  archiveDanger,
+  onButtonHoverChange,
+  p,
+}: {
+  itemLabel: string;
+  isPinned?: boolean;
+  onTogglePin?: () => void;
+  onRename?: () => void;
+  onCopyPath?: () => void;
+  onArchiveOrRestore?: () => void;
+  archiveIcon: string;
+  archiveLabel: string;
+  archiveDanger: boolean;
+  onButtonHoverChange: (id: string, hovered: boolean) => void;
+  p: SidebarPalette;
+}) {
+  return (
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 1 }}>
+      {onTogglePin ? (
+        <ActionIconButton
+          icon={isPinned ? "PinOff" : "Pin"}
+          label={isPinned ? `Unpin ${itemLabel}` : `Pin ${itemLabel}`}
+          onPress={onTogglePin}
+          onHoverChange={(h) => onButtonHoverChange("pin", h)}
+          p={p}
+          size={12.5}
+          active={isPinned}
+        />
+      ) : null}
+      {onRename ? (
+        <ActionIconButton
+          icon="Pencil"
+          label={`Rename ${itemLabel}`}
+          onPress={onRename}
+          onHoverChange={(h) => onButtonHoverChange("rename", h)}
+          p={p}
+          size={12.5}
+        />
+      ) : null}
+      {onCopyPath ? (
+        <ActionIconButton
+          icon="Copy"
+          label={`Copy path of ${itemLabel}`}
+          onPress={onCopyPath}
+          onHoverChange={(h) => onButtonHoverChange("copy-path", h)}
+          p={p}
+          size={12.5}
+        />
+      ) : null}
+      {onArchiveOrRestore ? (
+        <ActionIconButton
+          icon={archiveIcon}
+          label={archiveLabel}
+          onPress={onArchiveOrRestore}
+          onHoverChange={(h) => onButtonHoverChange("archive", h)}
+          p={p}
+          size={12.5}
+          danger={archiveDanger}
         />
       ) : null}
     </View>
@@ -569,6 +637,37 @@ export const SectionHeaderRow = memo(function SectionHeaderRow({
   );
 });
 
+export const ArchivedProjectHeaderRow = memo(function ArchivedProjectHeaderRow({
+  title,
+  collapsed,
+  workspaceCount,
+  g,
+  p,
+  onToggle,
+}: {
+  title: string;
+  collapsed: boolean;
+  workspaceCount: number;
+  g: SidebarGeometry;
+  p: SidebarPalette;
+  onToggle(): void;
+}) {
+  return (
+    <ProjectHeaderBase
+      title={title}
+      leadingIcon={null}
+      hostLabel={null}
+      collapsed={collapsed}
+      collapsedUrgency="none"
+      workspaceCount={workspaceCount}
+      muted
+      g={g}
+      p={p}
+      onToggle={onToggle}
+    />
+  );
+});
+
 export const WorkspaceGroupRow = memo(function WorkspaceGroupRow({
   workspaceRef,
   depth = 1,
@@ -578,9 +677,14 @@ export const WorkspaceGroupRow = memo(function WorkspaceGroupRow({
   showProjectTag = false,
   showBranchBadges,
   showDiffStats,
+  compact,
   g,
   p,
   onPress,
+  onTogglePin,
+  onRename,
+  onCopyPath,
+  onArchive,
   onContextMenu,
 }: {
   workspaceRef: WorkspaceRef;
@@ -591,9 +695,14 @@ export const WorkspaceGroupRow = memo(function WorkspaceGroupRow({
   showProjectTag?: boolean;
   showBranchBadges: boolean;
   showDiffStats: boolean;
+  compact: boolean;
   g: SidebarGeometry;
   p: SidebarPalette;
   onPress(): void;
+  onTogglePin(pinned: boolean): void;
+  onRename(info: { title: string; name: string }): void;
+  onCopyPath(directory: string): void;
+  onArchive(title: string): void;
   onContextMenu(
     x: number,
     y: number,
@@ -606,9 +715,15 @@ export const WorkspaceGroupRow = memo(function WorkspaceGroupRow({
   ): void;
 }) {
   const workspace = useWorkspace(workspaceRef);
-  const [hovered, setHovered] = useState(false);
+  const [rowHovered, setRowHovered] = useState(false);
+  const [hoveredChild, setHoveredChild] = useState<string | null>(null);
 
   if (!workspace) return null;
+
+  const hovered = rowHovered || hoveredChild !== null;
+  const setChildHover = (id: string, isOver: boolean) => {
+    setHoveredChild((cur) => (isOver ? id : cur === id ? null : cur));
+  };
 
   const title = workspace.title?.trim() || workspace.name;
   const isPinned = workspace.pinnedAt !== null;
@@ -622,6 +737,7 @@ export const WorkspaceGroupRow = memo(function WorkspaceGroupRow({
     workspace.diffStat !== null &&
     (workspace.diffStat.additions > 0 || workspace.diffStat.deletions > 0);
   const isEmpty = childCount === 0;
+  const showHoverBar = Platform.OS === "web" && !compact && hovered;
   const handleContextMenu = (x: number, y: number) =>
     onContextMenu(x, y, {
       title,
@@ -657,8 +773,8 @@ export const WorkspaceGroupRow = memo(function WorkspaceGroupRow({
             ? `Open workspace ${title}`
             : `${collapsed ? "Expand" : "Collapse"} workspace ${title}`
         }
-        onHoverIn={() => setHovered(true)}
-        onHoverOut={() => setHovered(false)}
+        onHoverIn={() => setRowHovered(true)}
+        onHoverOut={() => setRowHovered(false)}
         onPress={onPress}
         onLongPress={() => handleContextMenu(24, 24)}
         style={({ pressed }) => ({
@@ -723,10 +839,10 @@ export const WorkspaceGroupRow = memo(function WorkspaceGroupRow({
             {workspace.projectDisplayName}
           </Text>
         ) : null}
-        {isPinned && !showProjectTag ? (
+        {isPinned && !showProjectTag && !showHoverBar ? (
           <Icon name="Pin" size={11} color={p.foregroundMuted} />
         ) : null}
-        {showBranch && workspace.branch ? (
+        {showBranch && workspace.branch && !showHoverBar ? (
           <View
             style={{
               flexDirection: "row",
@@ -754,7 +870,27 @@ export const WorkspaceGroupRow = memo(function WorkspaceGroupRow({
           </View>
         ) : null}
         <View style={{ flex: 1 }} />
-        {hasDiff && workspace.diffStat ? (
+        {showHoverBar ? (
+          <WorkspaceHoverButtons
+            itemLabel={title}
+            isPinned={isPinned}
+            onTogglePin={() => {
+              setHoveredChild(null);
+              onTogglePin(isPinned);
+            }}
+            onRename={() => onRename({ title, name: workspace.name })}
+            onCopyPath={() => onCopyPath(workspace.directory)}
+            onArchiveOrRestore={() => {
+              setHoveredChild(null);
+              onArchive(title);
+            }}
+            archiveIcon="Archive"
+            archiveLabel={`Archive workspace ${title}`}
+            archiveDanger
+            onButtonHoverChange={setChildHover}
+            p={p}
+          />
+        ) : hasDiff && workspace.diffStat ? (
           <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
             {workspace.diffStat.additions > 0 ? (
               <Text style={{ color: p.statusSuccess, fontSize: g.subFontSize }}>
@@ -795,7 +931,6 @@ export const SessionRow = memo(function SessionRow({
   depth,
   isActive,
   isManualPinned,
-  hoverActions,
   dimClosedSessions,
   compact,
   g,
@@ -811,13 +946,12 @@ export const SessionRow = memo(function SessionRow({
   depth: number;
   isActive: boolean;
   isManualPinned: boolean;
-  hoverActions: readonly HoverAction[];
   dimClosedSessions: boolean;
   compact: boolean;
   g: SidebarGeometry;
   p: SidebarPalette;
   onPress(): void;
-  onUnpin(): void;
+  onUnpin?: () => void;
   onRename(currentTitle: string): void;
   onCopyId(id: string): void;
   onArchive(info: { title: string; running: boolean }): void;
@@ -840,7 +974,10 @@ export const SessionRow = memo(function SessionRow({
 
   const title = agent.title?.trim() || "Untitled session";
   const isClosed = agent.status === "closed";
-  const isRunning = agent.status === "running" || agent.status === "initializing";
+  const isRunning =
+    agent.status === "running" ||
+    agent.status === "initializing" ||
+    agent.backgroundWork.count > 0;
   let urgency: RowUrgency = "idle";
   if (agent.attentionReason === "permission") {
     urgency = "permission";
@@ -855,7 +992,8 @@ export const SessionRow = memo(function SessionRow({
   }
 
   const clampedDepth = Math.min(depth, 4);
-  const paddingLeft = g.railBaseX + clampedDepth * g.indentStep - 15;
+  const paddingLeft =
+    clampedDepth === 0 ? 10 : g.railBaseX + clampedDepth * g.indentStep - 15;
   const handleContextMenu = (x: number, y: number) =>
     onContextMenu(x, y, { title, id: agent.id, running: isRunning, pinned: isManualPinned });
   const webProps = webContextMenuProps(handleContextMenu);
@@ -865,7 +1003,7 @@ export const SessionRow = memo(function SessionRow({
       ? p.foregroundMuted
       : p.foreground;
   const iconColor = isActive ? p.foreground : p.foregroundMuted;
-  const showHoverBar = Platform.OS === "web" && !compact && hovered && hoverActions.length > 0;
+  const showHoverBar = Platform.OS === "web" && !compact && hovered;
 
   return (
     <View style={{ position: "relative", paddingHorizontal: 6 }} {...webProps}>
@@ -939,7 +1077,6 @@ export const SessionRow = memo(function SessionRow({
         <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
           {showHoverBar ? (
             <RowHoverButtons
-              actions={hoverActions}
               itemLabel={title}
               onRename={() => onRename(title)}
               onCopyId={() => onCopyId(agent.id)}
@@ -965,7 +1102,7 @@ export const SessionRow = memo(function SessionRow({
               </Text>
             </View>
           ) : null}
-          {isManualPinned ? (
+          {isManualPinned && onUnpin ? (
             <ManualPinButton
               itemLabel={title}
               onUnpin={() => {
@@ -988,7 +1125,6 @@ export const TerminalRow = memo(function TerminalRow({
   depth,
   isActive,
   isManualPinned,
-  hoverActions,
   compact,
   g,
   p,
@@ -1003,7 +1139,6 @@ export const TerminalRow = memo(function TerminalRow({
   depth: number;
   isActive: boolean;
   isManualPinned: boolean;
-  hoverActions: readonly HoverAction[];
   compact: boolean;
   g: SidebarGeometry;
   p: SidebarPalette;
@@ -1036,7 +1171,7 @@ export const TerminalRow = memo(function TerminalRow({
   const handleContextMenu = (x: number, y: number) =>
     onContextMenu(x, y, { title, id: terminalRef.id, isScript, pinned: isManualPinned });
   const webProps = webContextMenuProps(handleContextMenu);
-  const showHoverBar = Platform.OS === "web" && !compact && hovered && hoverActions.length > 0;
+  const showHoverBar = Platform.OS === "web" && !compact && hovered;
 
   return (
     <View style={{ position: "relative", paddingHorizontal: 6 }} {...webProps}>
@@ -1109,13 +1244,13 @@ export const TerminalRow = memo(function TerminalRow({
         <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
           {showHoverBar ? (
             <RowHoverButtons
-              actions={hoverActions}
               itemLabel={title}
               onRename={() => onRename(title)}
               onCopyId={() => onCopyId(terminalRef.id)}
               onArchive={onClose}
               onButtonHoverChange={setChildHover}
               archiveLabel={`Close ${title}`}
+              archiveIcon="Trash2"
               p={p}
             />
           ) : null}
@@ -1136,33 +1271,68 @@ export const TerminalRow = memo(function TerminalRow({
   );
 });
 
-export const ArchivedWorkspaceRow = memo(function ArchivedWorkspaceRow({
+interface ArchivedWorkspaceDisplayInfo {
+  readonly title: string;
+  readonly rawName: string;
+  readonly directory: string;
+  readonly pinned: boolean;
+}
+
+function ArchivedWorkspaceRowContent({
   name,
+  rawName,
+  directory,
   branch,
+  isPinned,
   isWorkspaceArchived,
   collapsed,
   childCount,
   showBranchBadges,
+  compact,
   g,
   p,
   onPress,
+  onTogglePin,
+  onRename,
+  onCopyPath,
+  onUnarchive,
   onContextMenu,
 }: {
   name: string;
+  rawName: string;
+  directory: string;
   branch: string | null;
+  isPinned: boolean;
   isWorkspaceArchived: boolean;
   collapsed: boolean;
   childCount: number;
   showBranchBadges: boolean;
+  compact: boolean;
   g: SidebarGeometry;
   p: SidebarPalette;
   onPress(): void;
-  onContextMenu(x: number, y: number): void;
+  onTogglePin?: (pinned: boolean) => void;
+  onRename(info: { title: string; rawName: string }): void;
+  onCopyPath(directory: string): void;
+  onUnarchive(displayName: string): void;
+  onContextMenu(x: number, y: number, info: ArchivedWorkspaceDisplayInfo): void;
 }) {
-  const [hovered, setHovered] = useState(false);
-  const webProps = webContextMenuProps(onContextMenu);
+  const [rowHovered, setRowHovered] = useState(false);
+  const [hoveredChild, setHoveredChild] = useState<string | null>(null);
+  const hovered = rowHovered || hoveredChild !== null;
+  const setChildHover = (id: string, isOver: boolean) => {
+    setHoveredChild((cur) => (isOver ? id : cur === id ? null : cur));
+  };
+
+  const handleContextMenu = (x: number, y: number) =>
+    onContextMenu(x, y, { title: name, rawName, directory, pinned: isPinned });
+  const webProps = webContextMenuProps(handleContextMenu);
   const paddingLeft = g.railBaseX + g.indentStep - 14;
   const isEmpty = childCount === 0;
+  const showHoverBar = Platform.OS === "web" && !compact && hovered;
+  const unarchiveLabel = isWorkspaceArchived
+    ? `Unarchive workspace ${name}`
+    : `Unarchive all sessions in ${name}`;
 
   return (
     <View style={{ position: "relative", paddingHorizontal: 6 }} {...webProps}>
@@ -1170,10 +1340,10 @@ export const ArchivedWorkspaceRow = memo(function ArchivedWorkspaceRow({
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={`${collapsed ? "Expand" : "Collapse"} archived workspace ${name}`}
-        onHoverIn={() => setHovered(true)}
-        onHoverOut={() => setHovered(false)}
+        onHoverIn={() => setRowHovered(true)}
+        onHoverOut={() => setRowHovered(false)}
         onPress={onPress}
-        onLongPress={() => onContextMenu(24, 24)}
+        onLongPress={() => handleContextMenu(24, 24)}
         style={({ pressed }) => ({
           flexDirection: "row",
           alignItems: "center",
@@ -1217,7 +1387,7 @@ export const ArchivedWorkspaceRow = memo(function ArchivedWorkspaceRow({
         >
           {name}
         </Text>
-        {showBranchBadges && branch && branch !== name ? (
+        {showBranchBadges && branch && branch !== name && !showHoverBar ? (
           <View
             style={{
               flexDirection: "row",
@@ -1241,7 +1411,31 @@ export const ArchivedWorkspaceRow = memo(function ArchivedWorkspaceRow({
           </View>
         ) : null}
         <View style={{ flex: 1 }} />
-        {isWorkspaceArchived ? (
+        {showHoverBar ? (
+          <WorkspaceHoverButtons
+            itemLabel={name}
+            isPinned={isPinned}
+            onTogglePin={
+              onTogglePin
+                ? () => {
+                    setHoveredChild(null);
+                    onTogglePin(isPinned);
+                  }
+                : undefined
+            }
+            onRename={() => onRename({ title: name, rawName })}
+            onCopyPath={directory ? () => onCopyPath(directory) : undefined}
+            onArchiveOrRestore={() => {
+              setHoveredChild(null);
+              onUnarchive(name);
+            }}
+            archiveIcon="ArchiveRestore"
+            archiveLabel={unarchiveLabel}
+            archiveDanger={false}
+            onButtonHoverChange={setChildHover}
+            p={p}
+          />
+        ) : isWorkspaceArchived ? (
           <Icon name="Archive" size={11} color={p.foregroundDim} />
         ) : null}
         {collapsed && childCount > 0 ? (
@@ -1261,37 +1455,189 @@ export const ArchivedWorkspaceRow = memo(function ArchivedWorkspaceRow({
       </Pressable>
     </View>
   );
+}
+
+function ActiveLabelArchivedWorkspaceRow({
+  activeWorkspaceRef,
+  fallbackName,
+  fallbackRawName,
+  fallbackDirectory,
+  fallbackBranch,
+  collapsed,
+  childCount,
+  showBranchBadges,
+  compact,
+  g,
+  p,
+  onPress,
+  onTogglePin,
+  onRename,
+  onCopyPath,
+  onUnarchive,
+  onContextMenu,
+}: {
+  activeWorkspaceRef: WorkspaceRef;
+  fallbackName: string;
+  fallbackRawName: string;
+  fallbackDirectory: string;
+  fallbackBranch: string | null;
+  collapsed: boolean;
+  childCount: number;
+  showBranchBadges: boolean;
+  compact: boolean;
+  g: SidebarGeometry;
+  p: SidebarPalette;
+  onPress(): void;
+  onTogglePin(pinned: boolean): void;
+  onRename(info: { title: string; rawName: string }): void;
+  onCopyPath(directory: string): void;
+  onUnarchive(displayName: string): void;
+  onContextMenu(x: number, y: number, info: ArchivedWorkspaceDisplayInfo): void;
+}) {
+  const live = useWorkspace(activeWorkspaceRef);
+  const name = live ? live.title?.trim() || live.name : fallbackName;
+  const rawName = live?.name ?? fallbackRawName;
+  const directory = live?.directory ?? fallbackDirectory;
+  const branch = live?.branch ?? fallbackBranch;
+  const isPinned = live ? live.pinnedAt !== null : false;
+
+  return (
+    <ArchivedWorkspaceRowContent
+      name={name}
+      rawName={rawName}
+      directory={directory}
+      branch={branch}
+      isPinned={isPinned}
+      isWorkspaceArchived={false}
+      collapsed={collapsed}
+      childCount={childCount}
+      showBranchBadges={showBranchBadges}
+      compact={compact}
+      g={g}
+      p={p}
+      onPress={onPress}
+      onTogglePin={onTogglePin}
+      onRename={onRename}
+      onCopyPath={onCopyPath}
+      onUnarchive={onUnarchive}
+      onContextMenu={onContextMenu}
+    />
+  );
+}
+
+export const ArchivedWorkspaceRow = memo(function ArchivedWorkspaceRow({
+  activeWorkspaceRef,
+  name,
+  rawName,
+  directory,
+  branch,
+  isWorkspaceArchived,
+  collapsed,
+  childCount,
+  showBranchBadges,
+  compact,
+  g,
+  p,
+  onPress,
+  onTogglePin,
+  onRename,
+  onCopyPath,
+  onUnarchive,
+  onContextMenu,
+}: {
+  activeWorkspaceRef: WorkspaceRef | null;
+  name: string;
+  rawName: string;
+  directory: string;
+  branch: string | null;
+  isWorkspaceArchived: boolean;
+  collapsed: boolean;
+  childCount: number;
+  showBranchBadges: boolean;
+  compact: boolean;
+  g: SidebarGeometry;
+  p: SidebarPalette;
+  onPress(): void;
+  onTogglePin?: (pinned: boolean) => void;
+  onRename(info: { title: string; rawName: string }): void;
+  onCopyPath(directory: string): void;
+  onUnarchive(displayName: string): void;
+  onContextMenu(x: number, y: number, info: ArchivedWorkspaceDisplayInfo): void;
+}) {
+  if (activeWorkspaceRef && !isWorkspaceArchived && onTogglePin) {
+    return (
+      <ActiveLabelArchivedWorkspaceRow
+        activeWorkspaceRef={activeWorkspaceRef}
+        fallbackName={name}
+        fallbackRawName={rawName}
+        fallbackDirectory={directory}
+        fallbackBranch={branch}
+        collapsed={collapsed}
+        childCount={childCount}
+        showBranchBadges={showBranchBadges}
+        compact={compact}
+        g={g}
+        p={p}
+        onPress={onPress}
+        onTogglePin={onTogglePin}
+        onRename={onRename}
+        onCopyPath={onCopyPath}
+        onUnarchive={onUnarchive}
+        onContextMenu={onContextMenu}
+      />
+    );
+  }
+
+  return (
+    <ArchivedWorkspaceRowContent
+      name={name}
+      rawName={rawName}
+      directory={directory}
+      branch={branch}
+      isPinned={false}
+      isWorkspaceArchived={isWorkspaceArchived}
+      collapsed={collapsed}
+      childCount={childCount}
+      showBranchBadges={showBranchBadges}
+      compact={compact}
+      g={g}
+      p={p}
+      onPress={onPress}
+      onRename={onRename}
+      onCopyPath={onCopyPath}
+      onUnarchive={onUnarchive}
+      onContextMenu={onContextMenu}
+    />
+  );
 });
 
 export const ArchivedSessionRow = memo(function ArchivedSessionRow({
-  agentId,
   hostId,
   provider,
   title,
   depth,
   isActive,
-  hoverActions,
   compact,
   g,
   p,
   onPress,
   onRename,
   onCopyId,
+  onUnarchive,
   onContextMenu,
 }: {
-  agentId: string;
   hostId: string;
   provider: string;
   title: string;
   depth: number;
   isActive: boolean;
-  hoverActions: readonly HoverAction[];
   compact: boolean;
   g: SidebarGeometry;
   p: SidebarPalette;
   onPress(): void;
   onRename(): void;
   onCopyId(): void;
+  onUnarchive(): void;
   onContextMenu(x: number, y: number): void;
 }) {
   const [rowHovered, setRowHovered] = useState(false);
@@ -1303,11 +1649,7 @@ export const ArchivedSessionRow = memo(function ArchivedSessionRow({
   const clampedDepth = Math.min(depth, 4);
   const paddingLeft = g.railBaseX + clampedDepth * g.indentStep - 15;
   const webProps = webContextMenuProps(onContextMenu);
-  const archivedHoverActions = hoverActions.filter(
-    (a) => a === "rename" || a === "copy-id",
-  );
-  const showHoverBar =
-    Platform.OS === "web" && !compact && hovered && archivedHoverActions.length > 0;
+  const showHoverBar = Platform.OS === "web" && !compact && hovered;
 
   return (
     <View style={{ position: "relative", paddingHorizontal: 6 }} {...webProps}>
@@ -1380,11 +1722,17 @@ export const ArchivedSessionRow = memo(function ArchivedSessionRow({
         </Text>
         {showHoverBar ? (
           <RowHoverButtons
-            actions={archivedHoverActions}
             itemLabel={title}
             onRename={onRename}
             onCopyId={onCopyId}
+            onArchive={() => {
+              setHoveredChild(null);
+              onUnarchive();
+            }}
             onButtonHoverChange={setChildHover}
+            archiveLabel={`Unarchive ${title}`}
+            archiveIcon="ArchiveRestore"
+            archiveDanger={false}
             p={p}
           />
         ) : null}

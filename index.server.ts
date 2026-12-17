@@ -4,8 +4,11 @@ import {
   listArchivedRpc,
   renameAgentRpc,
   renameTerminalRpc,
+  renameWorkspaceRpc,
   restoreWorkspaceRpc,
   searchContentRpc,
+  unarchiveAgentRpc,
+  unarchiveWorkspaceSessionsRpc,
 } from "./shared/rpc";
 import { createHandlers } from "./server/handlers";
 import { createLocalDaemonPool } from "./server/local-daemon";
@@ -31,7 +34,10 @@ export default function contribute(server: PluginServerContext) {
   server.handle(listArchivedRpc, handlers.handleListArchived);
   server.handle(renameAgentRpc, handlers.handleRenameAgent);
   server.handle(renameTerminalRpc, handlers.handleRenameTerminal);
+  server.handle(renameWorkspaceRpc, handlers.handleRenameWorkspace);
   server.handle(restoreWorkspaceRpc, handlers.handleRestoreWorkspace);
+  server.handle(unarchiveAgentRpc, handlers.handleUnarchiveAgent);
+  server.handle(unarchiveWorkspaceSessionsRpc, handlers.handleUnarchiveWorkspaceSessions);
   server.handle(searchContentRpc, handlers.handleSearchContent);
 
   server.handle(archivedChangedSub, async (_input, { push, signal }) => {

@@ -7,9 +7,6 @@ export type SortMode = (typeof sortModeValues)[number];
 export const searchScopeValues = ["title", "content"] as const;
 export type SearchScope = (typeof searchScopeValues)[number];
 
-export const hoverActionValues = ["rename", "copy-id", "archive"] as const;
-export type HoverAction = (typeof hoverActionValues)[number];
-
 export const densityValues = ["compact", "standard", "relaxed"] as const;
 export type SidebarDensity = (typeof densityValues)[number];
 
@@ -20,12 +17,6 @@ export const manualTabPinSchema = z.object({
 
 export type ManualTabPin = z.infer<typeof manualTabPinSchema>;
 export type WorkspaceManualTabPins = Readonly<Record<string, ManualTabPin>>;
-
-const DEFAULT_HOVER_ACTIONS: HoverAction[] = ["rename", "copy-id", "archive"];
-
-function isHoverAction(value: unknown): value is HoverAction {
-  return value === "rename" || value === "copy-id" || value === "archive";
-}
 
 export const sidebarlySettingsSchema = z.object({
   collapsedProjects: z.array(z.string()).default([]),
@@ -42,13 +33,6 @@ export const sidebarlySettingsSchema = z.object({
   sessionSort: z.enum(sortModeValues).default("created"),
   searchIncludeArchived: z.boolean().default(false),
   searchScope: z.enum(searchScopeValues).default("title"),
-  hoverActions: z
-    .preprocess(
-      (value) => (Array.isArray(value) ? value.filter(isHoverAction) : value),
-      z.array(z.enum(hoverActionValues)),
-    )
-    .default(DEFAULT_HOVER_ACTIONS)
-    .catch(DEFAULT_HOVER_ACTIONS),
   showSearchBar: z.boolean().default(true),
   showPinnedSection: z.boolean().default(true),
   showClosedSessions: z.boolean().default(true),
@@ -67,7 +51,7 @@ export const DEFAULT_SIDEBARLY_SETTINGS: SidebarlySettings = sidebarlySettingsSc
 export const sidebarlySettings = defineSettings({
   id: "sidebar",
   scope: "device",
-  version: 3,
+  version: 4,
   schema: sidebarlySettingsSchema,
   migrate(raw) {
     if (!raw || typeof raw !== "object") return {};
