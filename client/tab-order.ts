@@ -39,19 +39,29 @@ export function sortTabItemsByRule<T extends SortableTabMeta>(
   mode: SortMode,
 ): T[] {
   return [...items].sort((a, b) => {
-    if (mode === "name") {
+    if (mode === "alpha-asc") {
       const cmp = a.sortTitle.localeCompare(b.sortTitle);
       if (cmp !== 0) return cmp;
       return a.createdAt.localeCompare(b.createdAt);
     }
-    if (mode === "recent") {
-      const cmp = b.lastActivityAt.localeCompare(a.lastActivityAt);
+    if (mode === "alpha-desc") {
+      const cmp = b.sortTitle.localeCompare(a.sortTitle);
       if (cmp !== 0) return cmp;
       return b.createdAt.localeCompare(a.createdAt);
     }
-    // "created": oldest first
-    const cmp = a.createdAt.localeCompare(b.createdAt);
+    if (mode === "temporal-desc") {
+      // Temporal ↓ : recent to older
+      const cmp = b.lastActivityAt.localeCompare(a.lastActivityAt);
+      if (cmp !== 0) return cmp;
+      const cCmp = b.createdAt.localeCompare(a.createdAt);
+      if (cCmp !== 0) return cCmp;
+      return a.sortTitle.localeCompare(b.sortTitle);
+    }
+    // "temporal-asc" — Temporal ↑ : older to recent
+    const cmp = a.lastActivityAt.localeCompare(b.lastActivityAt);
     if (cmp !== 0) return cmp;
+    const cCmp = a.createdAt.localeCompare(b.createdAt);
+    if (cCmp !== 0) return cCmp;
     return a.sortTitle.localeCompare(b.sortTitle);
   });
 }

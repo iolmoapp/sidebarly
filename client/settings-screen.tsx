@@ -7,7 +7,14 @@ import {
   type ProjectRef,
 } from "@getpaseo/plugin/client";
 import { Icon, ScrollView, SettingsSwitch, Shortcut, useToast } from "@getpaseo/plugin/client/ui";
-import type { SearchScope, SidebarDensity, SortMode } from "../shared/settings";
+import {
+  parseSortMode,
+  toggleSortMode,
+  type SearchScope,
+  type SidebarDensity,
+  type SortField,
+  type SortMode,
+} from "../shared/settings";
 import { FOCUS_SEARCH_ACTION_ID } from "./sidebar-view";
 import { buildPalette, type SidebarPalette } from "./theme";
 import { useSidebarlyPrefs } from "./use-prefs";
@@ -17,10 +24,9 @@ export const SIDEBARLY_VIEW_ID = "sidebarly";
 
 const NOOP_SUBSCRIBE = () => () => {};
 
-const SORT_OPTIONS: readonly { value: SortMode; label: string }[] = [
-  { value: "recent", label: "Recent activity" },
-  { value: "name", label: "Name (A–Z)" },
-  { value: "created", label: "Created (oldest first)" },
+const SORT_FIELDS: readonly { field: SortField; label: string }[] = [
+  { field: "temporal", label: "Temporal" },
+  { field: "alpha", label: "Alphabetical" },
 ];
 
 const DENSITY_OPTIONS: readonly { value: SidebarDensity; label: string }[] = [
@@ -107,6 +113,71 @@ function ToggleRow({
         disabled={disabled}
         onValueChange={onValueChange}
       />
+    </View>
+  );
+}
+
+function SortToggleRow({
+  label,
+  hint,
+  value,
+  p,
+  onChange,
+}: {
+  label: string;
+  hint?: string;
+  value: SortMode;
+  p: SidebarPalette;
+  onChange(next: SortMode): void;
+}) {
+  const parsed = parseSortMode(value);
+  const arrowIcon = parsed.arrow === "down" ? "ArrowDown" : "ArrowUp";
+  return (
+    <View style={{ paddingHorizontal: 14, paddingVertical: 11, gap: 8 }}>
+      <View style={{ gap: 2 }}>
+        <Text style={{ color: p.foreground, fontSize: 13.5, fontWeight: "500" }}>{label}</Text>
+        {hint ? (
+          <Text style={{ color: p.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{hint}</Text>
+        ) : null}
+      </View>
+      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+        {SORT_FIELDS.map((opt) => {
+          const active = parsed.field === opt.field;
+          return (
+            <Pressable
+              key={opt.field}
+              accessibilityRole="button"
+              onPress={() => onChange(toggleSortMode(value, opt.field))}
+              style={({ pressed }) => ({
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 6,
+                paddingHorizontal: 11,
+                paddingVertical: 6,
+                borderRadius: 8,
+                borderWidth: 1,
+                borderColor: active ? p.foreground : p.border,
+                backgroundColor: active
+                  ? p.activeFill
+                  : pressed
+                    ? p.pressed
+                    : p.surface0,
+              })}
+            >
+              <Text
+                style={{
+                  color: active ? p.foreground : p.foregroundMuted,
+                  fontSize: 12.5,
+                  fontWeight: active ? "600" : "400",
+                }}
+              >
+                {opt.label}
+              </Text>
+              {active ? <Icon name={arrowIcon} size={13} color={p.foreground} /> : null}
+            </Pressable>
+          );
+        })}
+      </View>
     </View>
   );
 }
@@ -422,28 +493,25 @@ export function SidebarlySettingsScreen({ theme, layout }: PluginSurfaceProps) {
         subtitle="Applies identically to both active projects and the Archived section."
         p={p}
       >
-        <SegmentedRow<SortMode>
+        <SortToggleRow
           label="Projects"
           value={settings.projectSort}
-          options={SORT_OPTIONS}
           p={p}
           onChange={(projectSort) => update((cur) => ({ ...cur, projectSort }))}
         />
         <CardDivider p={p} />
-        <SegmentedRow<SortMode>
+        <SortToggleRow
           label="Workspaces"
           hint="Pinned workspaces always appear first inside their project."
           value={settings.workspaceSort}
-          options={SORT_OPTIONS}
           p={p}
           onChange={(workspaceSort) => update((cur) => ({ ...cur, workspaceSort }))}
         />
         <CardDivider p={p} />
-        <SegmentedRow<SortMode>
+        <SortToggleRow
           label="Tabs"
           hint="Synchronizes session and terminal order between the top tab bar and the sidebar. Other tabs stay where placed."
           value={settings.sessionSort}
-          options={SORT_OPTIONS}
           p={p}
           onChange={(sessionSort) => update((cur) => ({ ...cur, sessionSort }))}
         />

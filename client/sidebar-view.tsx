@@ -192,15 +192,26 @@ function sortArchivedSessions(
   mode: SortMode,
 ): ArchivedSessionItem[] {
   return [...sessions].sort((a, b) => {
-    if (mode === "name") {
-      const aTitle = (a.title?.trim() || "Untitled session").toLowerCase();
-      const bTitle = (b.title?.trim() || "Untitled session").toLowerCase();
-      return aTitle.localeCompare(bTitle);
+    const aTitle = (a.title?.trim() || "Untitled session").toLowerCase();
+    const bTitle = (b.title?.trim() || "Untitled session").toLowerCase();
+    if (mode === "alpha-asc") {
+      return aTitle.localeCompare(bTitle) || a.createdAt.localeCompare(b.createdAt);
     }
-    if (mode === "recent") {
-      return b.lastActivityAt.localeCompare(a.lastActivityAt);
+    if (mode === "alpha-desc") {
+      return bTitle.localeCompare(aTitle) || b.createdAt.localeCompare(a.createdAt);
     }
-    return a.createdAt.localeCompare(b.createdAt);
+    if (mode === "temporal-desc") {
+      return (
+        b.lastActivityAt.localeCompare(a.lastActivityAt) ||
+        b.createdAt.localeCompare(a.createdAt) ||
+        aTitle.localeCompare(bTitle)
+      );
+    }
+    return (
+      a.lastActivityAt.localeCompare(b.lastActivityAt) ||
+      a.createdAt.localeCompare(b.createdAt) ||
+      aTitle.localeCompare(bTitle)
+    );
   });
 }
 
@@ -671,6 +682,9 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
           : "0",
         a.provider || "",
         (a.title?.trim() || "Untitled session").toLowerCase(),
+        a.labels["forkly.sourceCreatedAt"] ?? "",
+        a.labels["forkly.sourceLastActivityAt"] ?? "",
+        a.labels["forkly.setupCompletedAt"] ?? "",
       ].join(KEY_SEP),
     }),
   });
@@ -753,21 +767,44 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
       const [
         workspaceKey = "",
         parentRaw = "",
-        createdAt = "",
+        rawCreatedAt = "",
         rawLastActivityAt = "",
         runningFlag = "0",
         provider = "",
         sortTitle = "",
+        forkSourceCreatedAt = "",
+        forkSourceLastActivityAt = "",
+        forkSetupCompletedAt = "",
       ] = group.title.split(KEY_SEP);
       if (!workspaceKey) continue;
 
-      // Prefer real lastUserMessageAt over updatedAt so unarchiving/renaming does not fake recency.
+      const createdAt = forkSourceCreatedAt || rawCreatedAt;
+      const rawActMs = Date.parse(rawLastActivityAt);
+      const setupAnchorMs = forkSetupCompletedAt
+        ? Date.parse(forkSetupCompletedAt) + 5_000
+        : Date.parse(rawCreatedAt) + 15_000;
+      const isInitialForkSetupBurst =
+        Boolean(forkSourceLastActivityAt) &&
+        runningFlag !== "1" &&
+        Number.isFinite(rawActMs) &&
+        Number.isFinite(setupAnchorMs) &&
+        rawActMs <= setupAnchorMs;
+
+      // Prefer real lastUserMessageAt over updatedAt so unarchiving/renaming/forking does not fake recency.
       const serverPromptAt = activeAgentLastPromptAt?.[ref.id];
       const hasLiveNewerActivity =
         runningFlag === "1" ||
-        (archivedFetchedAtIso.length > 0 && rawLastActivityAt > archivedFetchedAtIso);
+        (!isInitialForkSetupBurst &&
+          archivedFetchedAtIso.length > 0 &&
+          rawLastActivityAt > archivedFetchedAtIso);
       const lastActivityAt =
-        serverPromptAt && !hasLiveNewerActivity ? serverPromptAt : rawLastActivityAt;
+        runningFlag === "1"
+          ? rawLastActivityAt
+          : serverPromptAt && !hasLiveNewerActivity
+            ? serverPromptAt
+            : isInitialForkSetupBurst
+              ? forkSourceLastActivityAt
+              : rawLastActivityAt;
 
       wsByAgent.set(ref.key, workspaceKey);
       const entry: AgentMetaEntry = {
@@ -1140,8 +1177,11 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
         const bPinned = pinnedWorkspaceKeySet.has(b.key);
         if (aPinned !== bPinned) return aPinned ? -1 : 1;
 
-        if (settings.workspaceSort === "name") {
+        if (settings.workspaceSort === "alpha-asc") {
           return (nameIndex.get(a.key) ?? 0) - (nameIndex.get(b.key) ?? 0);
+        }
+        if (settings.workspaceSort === "alpha-desc") {
+          return (nameIndex.get(b.key) ?? 0) - (nameIndex.get(a.key) ?? 0);
         }
 
         const aTimes = workspaceActiveTimes.get(a.key);
@@ -1151,12 +1191,19 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
         if (aHas !== bHas) return aHas ? -1 : 1;
 
         if (aHas && bHas && aTimes && bTimes) {
-          if (settings.workspaceSort === "created") {
+          if (settings.workspaceSort === "temporal-asc") {
+            if (
+              aTimes.lastActivityAt &&
+              bTimes.lastActivityAt &&
+              aTimes.lastActivityAt !== bTimes.lastActivityAt
+            ) {
+              return aTimes.lastActivityAt.localeCompare(bTimes.lastActivityAt);
+            }
             if (aTimes.createdAt && bTimes.createdAt && aTimes.createdAt !== bTimes.createdAt) {
               return aTimes.createdAt.localeCompare(bTimes.createdAt);
             }
-            if (Boolean(aTimes.createdAt) !== Boolean(bTimes.createdAt)) {
-              return aTimes.createdAt ? -1 : 1;
+            if (Boolean(aTimes.lastActivityAt) !== Boolean(bTimes.lastActivityAt)) {
+              return aTimes.lastActivityAt ? -1 : 1;
             }
           } else {
             if (
@@ -1165,6 +1212,9 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
               aTimes.lastActivityAt !== bTimes.lastActivityAt
             ) {
               return bTimes.lastActivityAt.localeCompare(aTimes.lastActivityAt);
+            }
+            if (aTimes.createdAt && bTimes.createdAt && aTimes.createdAt !== bTimes.createdAt) {
+              return bTimes.createdAt.localeCompare(aTimes.createdAt);
             }
             if (Boolean(aTimes.lastActivityAt) !== Boolean(bTimes.lastActivityAt)) {
               return aTimes.lastActivityAt ? -1 : 1;
@@ -1254,7 +1304,13 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
       pushProject(projKey, projectRefByKey.get(projKey) ?? null, wsList);
     }
 
-    if (settings.projectSort === "recent") {
+    if (settings.projectSort === "alpha-desc") {
+      visible.sort((a, b) => {
+        if (a.key === UNGROUPED_PROJECT_KEY) return 1;
+        if (b.key === UNGROUPED_PROJECT_KEY) return -1;
+        return b.origIdx - a.origIdx;
+      });
+    } else if (settings.projectSort === "temporal-desc") {
       visible.sort((a, b) => {
         if (a.key === UNGROUPED_PROJECT_KEY) return 1;
         if (b.key === UNGROUPED_PROJECT_KEY) return -1;
@@ -1263,23 +1319,29 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
           if (a.lastActivityAt && b.lastActivityAt && a.lastActivityAt !== b.lastActivityAt) {
             return b.lastActivityAt.localeCompare(a.lastActivityAt);
           }
+          if (a.createdAt && b.createdAt && a.createdAt !== b.createdAt) {
+            return b.createdAt.localeCompare(a.createdAt);
+          }
           if (Boolean(a.lastActivityAt) !== Boolean(b.lastActivityAt)) {
             return a.lastActivityAt ? -1 : 1;
           }
         }
         return a.origIdx - b.origIdx;
       });
-    } else if (settings.projectSort === "created") {
+    } else if (settings.projectSort === "temporal-asc") {
       visible.sort((a, b) => {
         if (a.key === UNGROUPED_PROJECT_KEY) return 1;
         if (b.key === UNGROUPED_PROJECT_KEY) return -1;
         if (a.hasActiveTabs !== b.hasActiveTabs) return a.hasActiveTabs ? -1 : 1;
         if (a.hasActiveTabs && b.hasActiveTabs) {
+          if (a.lastActivityAt && b.lastActivityAt && a.lastActivityAt !== b.lastActivityAt) {
+            return a.lastActivityAt.localeCompare(b.lastActivityAt);
+          }
           if (a.createdAt && b.createdAt && a.createdAt !== b.createdAt) {
             return a.createdAt.localeCompare(b.createdAt);
           }
-          if (Boolean(a.createdAt) !== Boolean(b.createdAt)) {
-            return a.createdAt ? -1 : 1;
+          if (Boolean(a.lastActivityAt) !== Boolean(b.lastActivityAt)) {
+            return a.lastActivityAt ? -1 : 1;
           }
         }
         return a.origIdx - b.origIdx;
@@ -1372,8 +1434,11 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
       }
 
       const sortedWorkspaces = [...proj.workspaces].sort((a, b) => {
-        if (settings.workspaceSort === "name") {
+        if (settings.workspaceSort === "alpha-asc") {
           return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
+        }
+        if (settings.workspaceSort === "alpha-desc") {
+          return b.name.toLowerCase().localeCompare(a.name.toLowerCase());
         }
         const aT = wsTimes.get(a.workspaceId);
         const bT = wsTimes.get(b.workspaceId);
@@ -1381,14 +1446,16 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
         const bHas = Boolean(bT?.hasSessions);
         if (aHas !== bHas) return aHas ? -1 : 1;
 
-        if (settings.workspaceSort === "created") {
-          const aCreated = aT?.createdAt ?? a.createdAt ?? a.lastActivityAt;
-          const bCreated = bT?.createdAt ?? b.createdAt ?? b.lastActivityAt;
+        const aAct = aT?.lastActivityAt ?? a.lastActivityAt;
+        const bAct = bT?.lastActivityAt ?? b.lastActivityAt;
+        const aCreated = aT?.createdAt ?? a.createdAt ?? a.lastActivityAt;
+        const bCreated = bT?.createdAt ?? b.createdAt ?? b.lastActivityAt;
+        if (settings.workspaceSort === "temporal-asc") {
+          if (aAct !== bAct) return aAct.localeCompare(bAct);
           if (aCreated !== bCreated) return aCreated.localeCompare(bCreated);
         } else {
-          const aAct = aT?.lastActivityAt ?? a.lastActivityAt;
-          const bAct = bT?.lastActivityAt ?? b.lastActivityAt;
           if (aAct !== bAct) return bAct.localeCompare(aAct);
+          if (aCreated !== bCreated) return bCreated.localeCompare(aCreated);
         }
         return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
       });
@@ -1413,15 +1480,22 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     }
 
     groups.sort((a, b) => {
-      if (settings.projectSort === "name") {
+      if (settings.projectSort === "alpha-asc") {
         return a.projectName.toLowerCase().localeCompare(b.projectName.toLowerCase());
       }
-      if (settings.projectSort === "created") {
+      if (settings.projectSort === "alpha-desc") {
+        return b.projectName.toLowerCase().localeCompare(a.projectName.toLowerCase());
+      }
+      if (settings.projectSort === "temporal-asc") {
+        if (a.lastActivityAt !== b.lastActivityAt) {
+          return a.lastActivityAt.localeCompare(b.lastActivityAt);
+        }
         if (a.createdAt !== b.createdAt) return a.createdAt.localeCompare(b.createdAt);
       } else {
         if (a.lastActivityAt !== b.lastActivityAt) {
           return b.lastActivityAt.localeCompare(a.lastActivityAt);
         }
+        if (a.createdAt !== b.createdAt) return b.createdAt.localeCompare(a.createdAt);
       }
       return a.projectName.toLowerCase().localeCompare(b.projectName.toLowerCase());
     });

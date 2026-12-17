@@ -815,7 +815,12 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
           const ag = entry.agent;
           if (ag.archivedAt || ag.background) continue;
           if (ag.workspaceId) activeAgentWsIds.add(ag.workspaceId);
-          const promptAt = toIsoString(ag.lastUserMessageAt) ?? toIsoString(ag.createdAt);
+          const labels = ag.labels ?? {};
+          const sourceCreatedAt = toIsoString(labels["forkly.sourceCreatedAt"]);
+          const sourceLastActivityAt = toIsoString(labels["forkly.sourceLastActivityAt"]);
+          const effectiveCreatedAt = sourceCreatedAt ?? toIsoString(ag.createdAt);
+          const promptAt =
+            toIsoString(ag.lastUserMessageAt) ?? sourceLastActivityAt ?? effectiveCreatedAt;
           if (promptAt) activeAgentLastPromptAt[ag.id] = promptAt;
         }
         if (!res.pageInfo?.hasMore || !res.pageInfo.nextCursor) break;
@@ -954,11 +959,14 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
           seenAgentIds.add(ag.id);
 
           const wsId = ag.workspaceId || `cwd:${ag.cwd}`;
-          const createdAt = toIsoString(ag.createdAt) ?? archivedAt;
+          const labels = ag.labels ?? {};
+          const sourceCreatedAt = toIsoString(labels["forkly.sourceCreatedAt"]);
+          const sourceLastActivityAt = toIsoString(labels["forkly.sourceLastActivityAt"]);
+          const createdAt = sourceCreatedAt ?? toIsoString(ag.createdAt) ?? archivedAt;
           const updatedAt = toIsoString(ag.updatedAt) ?? archivedAt;
           const lastUserAt = toIsoString(ag.lastUserMessageAt);
-          // Prefer real prompt activity over updatedAt so archiving/renaming never inflates recency.
-          const lastActivityAt = lastUserAt ?? createdAt;
+          // Prefer real prompt activity over updatedAt so archiving/renaming/forking never inflates recency.
+          const lastActivityAt = lastUserAt ?? sourceLastActivityAt ?? createdAt;
           const parentAgentId =
             typeof ag.labels?.["paseo.parent-agent-id"] === "string"
               ? ag.labels["paseo.parent-agent-id"]

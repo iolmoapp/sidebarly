@@ -2,17 +2,23 @@ import { useEffect, useState, type ReactNode } from "react";
 import { Modal as RNModal, Platform, Pressable, Text, View } from "react-native";
 import { Icon, Modal, ProviderIcon, ScrollView } from "@getpaseo/plugin/client/ui";
 import type { NewTabMenuItem, TerminalProfileItem } from "../shared/rpc";
-import type { SearchScope, SidebarlySettings, SortMode } from "../shared/settings";
+import {
+  parseSortMode,
+  toggleSortMode,
+  type SearchScope,
+  type SidebarlySettings,
+  type SortField,
+  type SortMode,
+} from "../shared/settings";
 import type { SidebarPalette } from "./theme";
 import { getViewportSize, onEscapeKey } from "./web";
 
 const POPOVER_WIDTH = 248;
 const VIEWPORT_PAD = 8;
 
-const SORT_OPTIONS: readonly { value: SortMode; label: string }[] = [
-  { value: "recent", label: "Recent activity" },
-  { value: "name", label: "Name (A–Z)" },
-  { value: "created", label: "Created (oldest first)" },
+const SORT_FIELDS: readonly { field: SortField; label: string }[] = [
+  { field: "temporal", label: "Temporal" },
+  { field: "alpha", label: "Alphabetical" },
 ];
 
 const SEARCH_SCOPE_OPTIONS: readonly { value: SearchScope; label: string }[] = [
@@ -64,6 +70,7 @@ function OptionRow({
   selected,
   icon,
   leading,
+  trailingIcon,
   shortcut,
   compact,
   p,
@@ -73,6 +80,7 @@ function OptionRow({
   selected?: boolean;
   icon?: string;
   leading?: ReactNode;
+  trailingIcon?: string;
   shortcut?: string | null;
   compact: boolean;
   p: SidebarPalette;
@@ -133,7 +141,9 @@ function OptionRow({
           <Text style={{ color: p.foregroundMuted, fontSize: 11 }}>{shortcut}</Text>
         </View>
       ) : null}
-      {selected ? <Icon name="Check" size={13.5} color={p.foreground} /> : null}
+      {selected ? (
+        <Icon name={trailingIcon ?? "Check"} size={13.5} color={p.foreground} />
+      ) : null}
     </Pressable>
   );
 }
@@ -236,6 +246,29 @@ export function QuickControlsPopover({
   onChangeSessionSort(mode: SortMode): void;
   onOpenFullSettings(): void;
 }) {
+  const renderSortSection = (
+    prefix: string,
+    current: SortMode,
+    onChange: (next: SortMode) => void,
+  ) => {
+    const parsed = parseSortMode(current);
+    const arrowIcon = parsed.arrow === "down" ? "ArrowDown" : "ArrowUp";
+    return SORT_FIELDS.map((opt) => {
+      const isSelected = parsed.field === opt.field;
+      return (
+        <OptionRow
+          key={`${prefix}-${opt.field}`}
+          label={opt.label}
+          selected={isSelected}
+          trailingIcon={isSelected ? arrowIcon : undefined}
+          compact={compact}
+          p={p}
+          onPress={() => onChange(toggleSortMode(current, opt.field))}
+        />
+      );
+    });
+  };
+
   return (
     <DownRightPopoverShell
       open={open}
@@ -270,44 +303,17 @@ export function QuickControlsPopover({
         <Divider p={p} />
 
         <SectionLabel label="Projects" p={p} />
-        {SORT_OPTIONS.map((opt) => (
-          <OptionRow
-            key={`p-${opt.value}`}
-            label={opt.label}
-            selected={settings.projectSort === opt.value}
-            compact={compact}
-            p={p}
-            onPress={() => onChangeProjectSort(opt.value)}
-          />
-        ))}
+        {renderSortSection("p", settings.projectSort, onChangeProjectSort)}
 
         <Divider p={p} />
 
         <SectionLabel label="Workspaces" p={p} />
-        {SORT_OPTIONS.map((opt) => (
-          <OptionRow
-            key={`w-${opt.value}`}
-            label={opt.label}
-            selected={settings.workspaceSort === opt.value}
-            compact={compact}
-            p={p}
-            onPress={() => onChangeWorkspaceSort(opt.value)}
-          />
-        ))}
+        {renderSortSection("w", settings.workspaceSort, onChangeWorkspaceSort)}
 
         <Divider p={p} />
 
         <SectionLabel label="Tabs" p={p} />
-        {SORT_OPTIONS.map((opt) => (
-          <OptionRow
-            key={`s-${opt.value}`}
-            label={opt.label}
-            selected={settings.sessionSort === opt.value}
-            compact={compact}
-            p={p}
-            onPress={() => onChangeSessionSort(opt.value)}
-          />
-        ))}
+        {renderSortSection("s", settings.sessionSort, onChangeSessionSort)}
 
         <Divider p={p} />
 
