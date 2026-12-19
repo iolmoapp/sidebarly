@@ -63,7 +63,7 @@ async function tryConnect(
     clientId: "sidebarly-plugin-daemon",
     connectTimeoutMs: CONNECT_TIMEOUT_MS,
     reconnect: { enabled: false },
-    ...(legacyLocalCredential ? { legacyLocalCredential } : {}),
+    ...(legacyLocalCredential ? { localCredential: async () => legacyLocalCredential } : {}),
   });
   try {
     await daemon.connect();
