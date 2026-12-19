@@ -241,7 +241,7 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
           if (ws.projectId) backgroundProjectIds.add(ws.projectId);
           continue;
         }
-        byId.set(ws.id, ws.projectId);
+        byId.set(ws.id, ws.projectId ?? "");
       }
       if (!res.pageInfo?.hasMore || !res.pageInfo.nextCursor) break;
       if (page === MAX_ACTIVE_WORKSPACE_PAGES - 1) complete = false;
@@ -552,7 +552,7 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
               if (!res || res.workspaces.length === 0) break;
               const match = res.workspaces.find((w) => w.workspaceId === workspaceId);
               if (match) {
-                archivedProjectId = match.projectId;
+                archivedProjectId = match.projectId ?? "";
                 break;
               }
               if (!res.hasMore) break;
@@ -846,12 +846,14 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
             if (ws.projectId) backgroundProjectIds.add(ws.projectId);
             continue;
           }
-          const projMeta = projectMetaById.get(ws.projectId);
+          const projMeta = ws.projectId ? projectMetaById.get(ws.projectId) : undefined;
           activeWorkspaceById.set(ws.id, {
             workspaceId: ws.id,
-            projectId: ws.projectId,
+            projectId: ws.projectId ?? "__sidebarly_ungrouped__",
             projectName:
-              projMeta?.name ?? ws.projectDisplayName ?? fallbackProjectName(ws.workspaceDirectory),
+              projMeta?.name ??
+              ws.projectDisplayName ??
+              (ws.projectId ? fallbackProjectName(ws.workspaceDirectory) : "Other"),
             projectRootPath: projMeta?.rootPath ?? ws.projectRootPath ?? ws.workspaceDirectory,
             directory: ws.workspaceDirectory,
             name: ws.title?.trim() || ws.name,
@@ -889,11 +891,11 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
           if (ws.projectId) allArchivedProjectIds.add(ws.projectId);
           if (archivedWorkspacesById.has(ws.workspaceId)) continue;
           if (deletedWorkspaceIds.has(ws.workspaceId)) continue;
-          const projMeta = projectMetaById.get(ws.projectId);
+          const projMeta = ws.projectId ? projectMetaById.get(ws.projectId) : undefined;
           archivedWorkspacesById.set(ws.workspaceId, {
             workspaceId: ws.workspaceId,
-            projectId: ws.projectId,
-            projectName: projMeta?.name ?? ws.projectName,
+            projectId: ws.projectId ?? "__sidebarly_ungrouped__",
+            projectName: projMeta?.name ?? ws.projectName ?? "Other",
             projectRootPath: projMeta?.rootPath ?? "",
             directory: projMeta?.rootPath ?? "",
             name: ws.name,

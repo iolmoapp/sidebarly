@@ -23,21 +23,47 @@ function pickLocalEndpoint(rawListen: string): string {
   return loopback ?? entries[0]!;
 }
 
-async function connectLocalDaemon(): Promise<LocalDaemonClient> {
-  const home = resolvePaseoHome();
-  const configPath = path.join(home, "config.json");
-  const config = JSON.parse(await readFile(configPath, "utf8")) as {
-    daemon?: { listen?: unknown };
-  };
-  const listen = config.daemon?.listen;
-  if (typeof listen !== "string" || !listen) {
-    throw new Error(`Missing daemon.listen in ${configPath}`);
+function normalizeOwnerEndpoint(raw: string): string {
+  const trimmed = raw.trim();
+  if (/^(?:unix|pipe|tcp|wss?):\/\//i.test(trimmed)) return trimmed;
+  if (trimmed.startsWith("\\\\.\\pipe\\")) return `pipe://${trimmed}`;
+  return `unix://${trimmed}`;
+}
+
+async function readOwnerEndpoint(filePath: string): Promise<string | null> {
+  try {
+    const parsed = JSON.parse(await readFile(filePath, "utf8")) as {
+      ownerEndpoint?: unknown;
+    };
+    if (typeof parsed.ownerEndpoint === "string" && parsed.ownerEndpoint.trim()) {
+      return normalizeOwnerEndpoint(parsed.ownerEndpoint);
+    }
+  } catch {
+    // Missing or unreadable on older daemons or before worker startup.
   }
-  const endpoint = pickLocalEndpoint(listen);
+  return null;
+}
+
+async function readLegacyLocalCredential(home: string): Promise<string | undefined> {
+  try {
+    const token = (await readFile(path.join(home, "local-credential"), "utf8")).trim();
+    return token || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+const CONNECT_TIMEOUT_MS = 4_000;
+
+async function tryConnect(
+  endpoint: string,
+  legacyLocalCredential?: string,
+): Promise<LocalDaemonClient> {
   const daemon = createHostClient(endpoint, {
     clientId: "sidebarly-plugin-daemon",
-    localCredential: async () =>
-      (await readFile(path.join(home, "local-credential"), "utf8")).trim(),
+    connectTimeoutMs: CONNECT_TIMEOUT_MS,
+    reconnect: { enabled: false },
+    ...(legacyLocalCredential ? { legacyLocalCredential } : {}),
   });
   try {
     await daemon.connect();
@@ -46,6 +72,54 @@ async function connectLocalDaemon(): Promise<LocalDaemonClient> {
     await daemon.close().catch(() => {});
     throw err;
   }
+}
+
+async function connectLocalDaemon(): Promise<LocalDaemonClient> {
+  const home = resolvePaseoHome();
+  const candidates: { endpoint: string; legacyLocalCredential?: string }[] = [];
+  const seen = new Set<string>();
+
+  // Prefer Paseo 0.21.4+ / 0.22.0+ owner IPC socket/pipe (local-credential was removed in 0.22.0).
+  for (const file of ["worker-owner-endpoint.json", "paseo.pid"]) {
+    const ownerEndpoint = await readOwnerEndpoint(path.join(home, file));
+    if (ownerEndpoint && !seen.has(ownerEndpoint)) {
+      seen.add(ownerEndpoint);
+      candidates.push({ endpoint: ownerEndpoint });
+    }
+  }
+
+  // Fallback to config.json daemon.listen (+ optional legacy local-credential on pre-0.22 daemons).
+  try {
+    const configPath = path.join(home, "config.json");
+    const config = JSON.parse(await readFile(configPath, "utf8")) as {
+      daemon?: { listen?: unknown };
+    };
+    const listen = config.daemon?.listen;
+    if (typeof listen === "string" && listen.trim()) {
+      const endpoint = pickLocalEndpoint(listen);
+      if (!seen.has(endpoint)) {
+        seen.add(endpoint);
+        const legacyLocalCredential = await readLegacyLocalCredential(home);
+        candidates.push({ endpoint, legacyLocalCredential });
+      }
+    }
+  } catch {
+    // Ignore missing/unreadable config.json when owner IPC already supplied an endpoint.
+  }
+
+  if (candidates.length === 0) {
+    throw new Error(`Could not resolve local Paseo daemon endpoint in ${home}`);
+  }
+
+  let lastError: unknown;
+  for (const candidate of candidates) {
+    try {
+      return await tryConnect(candidate.endpoint, candidate.legacyLocalCredential);
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error("Failed to connect to local Paseo daemon");
 }
 
 const DEFAULT_TIMEOUT_MS = 12_000;
@@ -70,12 +144,20 @@ export function createLocalDaemonPool(): LocalDaemonPool {
     timeoutMs = DEFAULT_TIMEOUT_MS,
   ): Promise<T> {
     if (stopped) throw new Error("Sidebarly daemon pool stopped");
-    const current = (pending ??= connectLocalDaemon());
+    const existing = pending;
+    let active = (pending ??= connectLocalDaemon());
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       return await Promise.race([
-        current.then(async (client) => {
+        active.then(async (client) => {
           if (stopped) throw new Error("Sidebarly daemon pool stopped");
+          if (existing === active && !client.isConnected) {
+            await drop(active);
+            active = (pending ??= connectLocalDaemon());
+            const freshClient = await active;
+            if (stopped) throw new Error("Sidebarly daemon pool stopped");
+            return work(freshClient);
+          }
           return work(client);
         }),
         new Promise<never>((_, reject) => {
@@ -83,7 +165,7 @@ export function createLocalDaemonPool(): LocalDaemonPool {
         }),
       ]);
     } catch (err) {
-      await drop(current);
+      await drop(active);
       throw err;
     } finally {
       if (timer) clearTimeout(timer);
