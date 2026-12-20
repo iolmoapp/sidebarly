@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import type {
@@ -96,6 +96,69 @@ async function recordDeletedWorkspaceIds(ids: Iterable<string>): Promise<void> {
   const filePath = deletedWorkspacesFilePath();
   await mkdir(path.dirname(filePath), { recursive: true });
   await writeFile(filePath, JSON.stringify([...existing], null, 2), "utf8");
+}
+
+/**
+ * Conservatively checks if a local/installed plugin directory still declares any `addWorkspacePanel`.
+ * Fails open (`true`) if unreadable so valid panels are never mistakenly hidden.
+ */
+async function pluginDeclaresWorkspacePanel(pluginDir: string | undefined): Promise<boolean> {
+  if (!pluginDir) return true;
+  const candidateFiles: string[] = [];
+
+  for (const entry of ["index.client.tsx", "index.client.ts", "index.client.js", "index.client.mjs"]) {
+    candidateFiles.push(path.join(pluginDir, entry));
+  }
+
+  const collectClientFiles = async (dir: string, depth: number) => {
+    if (depth > 2) return;
+    let entries;
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (ent.name === "node_modules" || ent.name.startsWith(".")) continue;
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        await collectClientFiles(full, depth + 1);
+      } else if (/\.(?:tsx?|mjs|cjs|js)$/.test(ent.name)) {
+        candidateFiles.push(full);
+      }
+    }
+  };
+  await collectClientFiles(path.join(pluginDir, "client"), 0);
+
+  let readAny = false;
+  for (const filePath of candidateFiles) {
+    try {
+      const content = await readFile(filePath, "utf8");
+      readAny = true;
+      if (content.includes("addWorkspacePanel")) return true;
+    } catch {
+      // Missing candidate filename; continue scanning.
+    }
+  }
+  return !readAny;
+}
+
+function addHiddenItemAliases(hiddenSet: Set<string>, rawId: string): void {
+  const id = rawId.trim();
+  if (!id) return;
+  hiddenSet.add(id);
+  if (id.startsWith("tab:plugin:")) {
+    const rest = id.slice("tab:plugin:".length);
+    const sep = rest.indexOf(":") > 0 ? rest.indexOf(":") : rest.indexOf("/");
+    if (sep > 0 && sep < rest.length - 1) {
+      const pluginId = rest.slice(0, sep);
+      const panelSlug = rest.slice(sep + 1);
+      hiddenSet.add(`tab:plugin:${pluginId}:${panelSlug}`);
+      hiddenSet.add(`tab:plugin:${pluginId}/${panelSlug}`);
+      hiddenSet.add(`plugin:${pluginId}:${panelSlug}`);
+      hiddenSet.add(`${pluginId}/${panelSlug}`);
+    }
+  }
 }
 
 export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () => void) {
@@ -1311,6 +1374,7 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
 
     const terminalProfiles: TerminalProfileItem[] = [];
     const enabledPluginIds = new Set<string>();
+    const enabledPluginPaths = new Map<string, string>();
     let hasPluginConfigList = false;
 
     try {
@@ -1325,7 +1389,7 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
             icon?: unknown;
           }>;
         };
-        plugins?: Record<string, { enabled?: unknown }>;
+        plugins?: Record<string, { enabled?: unknown; path?: unknown }>;
       };
 
       const rawProfiles = parsed.daemon?.terminalProfiles;
@@ -1356,6 +1420,9 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
         for (const [id, entry] of Object.entries(parsed.plugins)) {
           if (entry && entry.enabled !== false) {
             enabledPluginIds.add(id);
+            if (typeof entry.path === "string" && entry.path.trim()) {
+              enabledPluginPaths.set(id, entry.path.trim());
+            }
           }
         }
       }
@@ -1370,11 +1437,16 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
       hiddenIds?: string[];
       knownItems?: Array<{ id?: string; label?: string; source?: string; kind?: string }>;
     }
+    const settingsCandidates: Array<readonly [string, string]> = [];
+    if (!hasPluginConfigList || enabledPluginIds.has("pillsly")) {
+      settingsCandidates.push(["pillsly", "pillsly.json"]);
+    }
+    if (!hasPluginConfigList || enabledPluginIds.has("pills")) {
+      settingsCandidates.push(["pills", "pills.json"]);
+    }
+
     let pillsMenu: PillsNewTabMenuRaw | null = null;
-    for (const [pluginDir, fileName] of [
-      ["pillsly", "pillsly.json"],
-      ["pills", "pills.json"],
-    ] as const) {
+    for (const [pluginDir, fileName] of settingsCandidates) {
       try {
         const rawPills = await readFile(
           path.join(home, "plugin-settings", pluginDir, fileName),
@@ -1392,9 +1464,12 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
     }
 
     const pillsActive = Boolean(pillsMenu && pillsMenu.enabled !== false);
-    const hiddenSet = new Set<string>(
-      pillsActive && Array.isArray(pillsMenu?.hiddenIds) ? pillsMenu.hiddenIds : [],
-    );
+    const hiddenSet = new Set<string>();
+    if (pillsActive && Array.isArray(pillsMenu?.hiddenIds)) {
+      for (const rawId of pillsMenu.hiddenIds) {
+        if (typeof rawId === "string") addHiddenItemAliases(hiddenSet, rawId);
+      }
+    }
     const orderList = pillsActive && Array.isArray(pillsMenu?.order) ? pillsMenu.order : [];
 
     const catalog: NewTabMenuItem[] = [
@@ -1426,6 +1501,7 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
 
     const seenIds = new Set(catalog.map((item) => item.id));
     const knownItems = Array.isArray(pillsMenu?.knownItems) ? pillsMenu.knownItems : [];
+    const pluginPanelCheckCache = new Map<string, boolean>();
     for (const item of knownItems) {
       if (typeof item.id !== "string" || !item.id.startsWith("tab:plugin:")) continue;
       if (seenIds.has(item.id)) continue;
@@ -1435,6 +1511,13 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
       const pluginId = rest.slice(0, colonIdx);
       const panelSlug = rest.slice(colonIdx + 1);
       if (hasPluginConfigList && !enabledPluginIds.has(pluginId)) continue;
+
+      let hasWorkspacePanel = pluginPanelCheckCache.get(pluginId);
+      if (hasWorkspacePanel === undefined) {
+        hasWorkspacePanel = await pluginDeclaresWorkspacePanel(enabledPluginPaths.get(pluginId));
+        pluginPanelCheckCache.set(pluginId, hasWorkspacePanel);
+      }
+      if (!hasWorkspacePanel) continue;
 
       const label =
         typeof item.label === "string" && item.label.trim() ? item.label.trim() : panelSlug;
@@ -1465,7 +1548,13 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
       icon: "ArchiveRestore",
     });
 
-    const visible = pillsActive ? catalog.filter((item) => !hiddenSet.has(item.id)) : catalog;
+    const visible = pillsActive
+      ? catalog.filter(
+          (item) =>
+            !hiddenSet.has(item.id) &&
+            !(item.panelId && hiddenSet.has(item.panelId)),
+        )
+      : catalog;
 
     let ordered = visible;
     if (pillsActive && orderList.length > 0) {

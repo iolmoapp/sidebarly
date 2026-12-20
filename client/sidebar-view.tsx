@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, Text, View, type TextInput as NativeTextInput } from "react-native";
+import { Platform, Pressable, Text, View, type TextInput as NativeTextInput } from "react-native";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   useActionHandler,
@@ -102,7 +102,14 @@ import {
   type RowUrgency,
 } from "./tree-rows";
 import { useSidebarlyPrefs } from "./use-prefs";
+import { resolveWorkspaceNewTabMenu, useLivePillsNewTabMenu } from "./pills-sync";
 import { triggerWorkspaceNewTabShortcut } from "./web";
+import {
+  clearPendingWorkspaceNewTabLaunch,
+  hasPendingWorkspaceNewTabLaunch,
+  queueWorkspaceNewTabLaunch,
+  tryLaunchWorkspaceNewTab,
+} from "./workspace-launcher";
 import { useFocusedTab, useSidebarlyHost } from "./workspace-layout";
 
 const UNGROUPED_PROJECT_KEY = "__sidebarly_ungrouped__";
@@ -415,9 +422,22 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
   const newTabMenuQuery = useQuery({
     queryKey: ["sidebarly", "new-tab-menu"],
     queryFn: () => getNewTabMenu({}),
-    staleTime: 10_000,
+    staleTime: 0,
     retry: 1,
   });
+
+  const livePillsNewTab = useLivePillsNewTabMenu(
+    newTabMenuTarget?.wsRef.hostId ?? active.workspace?.hostId ?? undefined,
+    newTabMenuTarget !== null,
+  );
+  const prevPillsSigRef = useRef<string | null>(null);
+  useEffect(() => {
+    const sig = livePillsNewTab?.signature ?? null;
+    if (prevPillsSigRef.current !== null && sig !== prevPillsSigRef.current) {
+      void queryClient.invalidateQueries({ queryKey: ["sidebarly", "new-tab-menu"] });
+    }
+    prevPillsSigRef.current = sig;
+  }, [livePillsNewTab?.signature, queryClient]);
 
   const openWorkspaceNewTabMenu = useCallback(
     (
@@ -597,8 +617,9 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
   const activeAgentKey =
     activeTerminalId !== null || activeNonSessionTab ? null : (active.agent?.key ?? null);
 
-  // Open a new draft Agent or Browser tab in a workspace via Paseo's native workspace shortcut
-  // (workspaceLayout.open cannot open paseo/draft or parameterless paseo/browser).
+  // Open a new draft Agent or Browser tab in a workspace across Desktop, Web, iOS, and Android.
+  // Primary path invokes Paseo's native workspace launcher observed via react/jsx-runtime;
+  // Web/Desktop keeps Cmd/Ctrl+Shift+A/B shortcut dispatch as a fallback.
   const pendingNewTabShortcutRef = useRef<{
     readonly wsRef: WorkspaceRef;
     readonly kind: "agent" | "browser";
@@ -613,15 +634,40 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     }
   }, []);
 
-  const dispatchShortcutWithRetries = useCallback(
-    (wsRef: WorkspaceRef, kind: "agent" | "browser", delaysMs: readonly number[]) => {
+  const showNewTabFallbackHint = useCallback(
+    (kind: "agent" | "browser") => {
+      toast.show(
+        kind === "agent"
+          ? "Use the workspace + menu to start a new Agent"
+          : "Use the workspace + menu to open a Browser tab",
+      );
+    },
+    [toast],
+  );
+
+  const dispatchNewTabWithRetries = useCallback(
+    (
+      wsRef: WorkspaceRef,
+      kind: "agent" | "browser",
+      delaysMs: readonly number[],
+      allowActiveFallback: boolean,
+      requirePending: boolean,
+    ) => {
       clearNewTabShortcutTimer();
       const attempt = (idx: number) => {
         const delay = delaysMs[idx];
         if (delay === undefined) return;
         newTabShortcutTimerRef.current = setTimeout(() => {
           newTabShortcutTimerRef.current = null;
-          if (triggerWorkspaceNewTabShortcut(kind)) return;
+          if (requirePending && !hasPendingWorkspaceNewTabLaunch(wsRef.key)) return;
+          if (tryLaunchWorkspaceNewTab(wsRef.key, kind, { allowActiveFallback })) {
+            clearPendingWorkspaceNewTabLaunch();
+            return;
+          }
+          if (Platform.OS === "web" && triggerWorkspaceNewTabShortcut(kind)) {
+            clearPendingWorkspaceNewTabLaunch();
+            return;
+          }
           if (idx === 0) {
             // Re-focus workspace in case Settings or a plugin screen was covering it.
             navigation.openWorkspace(wsRef);
@@ -630,16 +676,13 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
             attempt(idx + 1);
             return;
           }
-          toast.show(
-            kind === "agent"
-              ? "Use the workspace + menu to start a new Agent"
-              : "Use the workspace + menu to open a Browser tab",
-          );
+          clearPendingWorkspaceNewTabLaunch();
+          showNewTabFallbackHint(kind);
         }, delay);
       };
       attempt(0);
     },
-    [clearNewTabShortcutTimer, navigation, toast],
+    [clearNewTabShortcutTimer, navigation, showNewTabFallbackHint],
   );
 
   useEffect(() => {
@@ -651,26 +694,55 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     }
     if (activeWorkspaceKey !== pending.wsRef.key) return;
     pendingNewTabShortcutRef.current = null;
-    dispatchShortcutWithRetries(pending.wsRef, pending.kind, [60, 180, 360]);
-  }, [activeWorkspaceKey, dispatchShortcutWithRetries]);
+    // Let the workspace's own render-triggered pending launch fire first without duplicating.
+    clearNewTabShortcutTimer();
+    newTabShortcutTimerRef.current = setTimeout(() => {
+      newTabShortcutTimerRef.current = null;
+      if (!hasPendingWorkspaceNewTabLaunch(pending.wsRef.key)) return;
+      dispatchNewTabWithRetries(pending.wsRef, pending.kind, [0, 180, 420], true, true);
+    }, 220);
+  }, [activeWorkspaceKey, clearNewTabShortcutTimer, dispatchNewTabWithRetries]);
 
   const triggerNewTabInWorkspace = useCallback(
     (wsRef: WorkspaceRef, kind: "agent" | "browser") => {
-      dismiss();
+      clearNewTabShortcutTimer();
+      clearPendingWorkspaceNewTabLaunch();
       if (activeWorkspaceKey === wsRef.key) {
         pendingNewTabShortcutRef.current = null;
-        dispatchShortcutWithRetries(wsRef, kind, [30, 120, 280]);
+        navigation.openWorkspace(wsRef);
+        dismiss();
+        newTabShortcutTimerRef.current = setTimeout(() => {
+          newTabShortcutTimerRef.current = null;
+          if (tryLaunchWorkspaceNewTab(wsRef.key, kind, { allowActiveFallback: true })) return;
+          if (Platform.OS === "web" && triggerWorkspaceNewTabShortcut(kind)) return;
+          // Cold start fallback: queue for next WorkspaceScreen render + bounded retries.
+          queueWorkspaceNewTabLaunch(wsRef.key, kind, clearNewTabShortcutTimer);
+          dispatchNewTabWithRetries(wsRef, kind, [140, 360], true, true);
+        }, 60);
         return;
       }
-      clearNewTabShortcutTimer();
       pendingNewTabShortcutRef.current = {
         wsRef,
         kind,
-        expiresAt: Date.now() + 4000,
+        expiresAt: Date.now() + 5000,
       };
+      queueWorkspaceNewTabLaunch(wsRef.key, kind, () => {
+        pendingNewTabShortcutRef.current = null;
+        clearNewTabShortcutTimer();
+      });
       navigation.openWorkspace(wsRef);
+      dismiss();
+      // Safety net if target workspace stayed mounted in cache without re-rendering.
+      newTabShortcutTimerRef.current = setTimeout(() => {
+        newTabShortcutTimerRef.current = null;
+        if (!hasPendingWorkspaceNewTabLaunch(wsRef.key)) return;
+        if (tryLaunchWorkspaceNewTab(wsRef.key, kind, { allowActiveFallback: false })) {
+          pendingNewTabShortcutRef.current = null;
+          clearPendingWorkspaceNewTabLaunch();
+        }
+      }, 450);
     },
-    [activeWorkspaceKey, clearNewTabShortcutTimer, dismiss, dispatchShortcutWithRetries, navigation],
+    [activeWorkspaceKey, clearNewTabShortcutTimer, dismiss, dispatchNewTabWithRetries, navigation],
   );
 
   // Open newly created terminals using the live TerminalRef from `useTerminals`
@@ -772,6 +844,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
 
   useEffect(() => {
     return () => {
+      clearPendingWorkspaceNewTabLaunch();
       clearNewTabShortcutTimer();
       clearTerminalFallbackTimer();
       clearTerminalRefocusTimers();
@@ -3252,6 +3325,28 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
   const hasNoResults =
     topStatusSessions.length === 0 && visibleProjects.length === 0 && !showArchivedSection;
 
+  const resolvedNewTabMenu = useMemo(() => {
+    const baseItems: readonly NewTabMenuItem[] = newTabMenuQuery.data?.items ?? [
+      {
+        id: "tab:agent",
+        label: "Agent",
+        kind: "builtin",
+        panelId: "paseo/agent",
+        shortcut: "⇧⌘A",
+        icon: "SquarePen",
+      },
+      {
+        id: "tab:terminal",
+        label: "Terminal",
+        kind: "builtin",
+        panelId: "paseo/terminal",
+        shortcut: "⇧⌘T",
+        icon: "Terminal",
+      },
+    ];
+    return resolveWorkspaceNewTabMenu(baseItems, livePillsNewTab);
+  }, [newTabMenuQuery.data?.items, livePillsNewTab]);
+
   return (
     <View style={{ flex: 1, backgroundColor: p.surface0 }}>
       <TerminalBridge
@@ -3854,27 +3949,8 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
         workspaceTitle={newTabMenuTarget?.title ?? "Workspace"}
         hostId={newTabMenuTarget?.wsRef.hostId ?? archivedHostId ?? onlineHostIds[0] ?? ""}
         compact={layout.compact}
-        items={
-          newTabMenuQuery.data?.items ?? [
-            {
-              id: "tab:agent",
-              label: "Agent",
-              kind: "builtin",
-              panelId: "paseo/agent",
-              shortcut: "⇧⌘A",
-              icon: "SquarePen",
-            },
-            {
-              id: "tab:terminal",
-              label: "Terminal",
-              kind: "builtin",
-              panelId: "paseo/terminal",
-              shortcut: "⇧⌘T",
-              icon: "Terminal",
-            },
-          ]
-        }
-        showHistorySeparator={newTabMenuQuery.data?.showHistorySeparator ?? false}
+        items={resolvedNewTabMenu.items}
+        showHistorySeparator={resolvedNewTabMenu.showHistorySeparator}
         terminalProfiles={newTabMenuQuery.data?.terminalProfiles ?? []}
         p={p}
         onClose={() => setNewTabMenuTarget(null)}

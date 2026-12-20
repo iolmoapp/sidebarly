@@ -10,10 +10,12 @@ import {
   SETTINGS_SCREEN_ID,
   SidebarlyView,
 } from "./client/sidebar-view";
+import { installWorkspaceLauncher } from "./client/workspace-launcher";
 import { SidebarlyHostContext, extractHostContext } from "./client/workspace-layout";
 
 export default function contribute(client: PluginClientContext) {
   const hostContext = extractHostContext(client);
+  const stopWorkspaceLauncher = installWorkspaceLauncher();
 
   function BoundSidebarView(props: PluginSidebarViewProps) {
     return (
@@ -32,6 +34,7 @@ export default function contribute(client: PluginClientContext) {
   }
 
   const cleanups = [
+    stopWorkspaceLauncher,
     client.addSidebarView({
       id: SIDEBARLY_VIEW_ID,
       title: "Sidebarly",
