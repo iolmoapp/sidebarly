@@ -1,4 +1,14 @@
+import { createElement, isValidElement, type ReactElement } from "react";
 import * as jsxRuntimeNs from "react/jsx-runtime";
+import {
+  MobileNativeTabRowWrapper,
+  MobileNativeTabTrailing,
+  MobileTabSheetScrollLock,
+  lookupMobileSwitcherTab,
+  recordMobileSwitcherTabs,
+  setMobileNativeReorderExecutor,
+} from "./mobile-native-tabs";
+import { isTouchDevice } from "./touch-drag";
 
 export type WorkspaceNewTabKind = "agent" | "browser";
 
@@ -32,6 +42,8 @@ interface LauncherHubState {
   readonly draftOpenersByWsKey: Map<string, DraftTabOpener>;
   readonly paneReorderersByWsKey: Map<string, PaneTabReorderer>;
   readonly desktopRowReorderersByPaneKey: Map<string, DesktopTabRowReorderer>;
+  readonly focusedPaneIdByWsKey: Map<string, string>;
+  readonly reordererReadyListeners: Set<(wsKey: string) => void>;
   lastLauncher: WorkspaceLauncherLike | null;
   pending: PendingLaunch | null;
   pendingTimer: ReturnType<typeof setTimeout> | null;
@@ -46,7 +58,7 @@ interface PatchedRuntimeState {
 }
 
 const PATCH_STATE_KEY = Symbol.for("sidebarly.workspaceLauncherPatch.v1");
-const HUB_STATE_KEY = Symbol.for("sidebarly.workspaceLauncherHub.v2");
+const HUB_STATE_KEY = Symbol.for("sidebarly.workspaceLauncherHub.v4");
 const MAX_TRACKED_WORKSPACES = 64;
 
 function getLauncherHub(): LauncherHubState {
@@ -58,6 +70,8 @@ function getLauncherHub(): LauncherHubState {
     draftOpenersByWsKey: new Map(),
     paneReorderersByWsKey: new Map(),
     desktopRowReorderersByPaneKey: new Map(),
+    focusedPaneIdByWsKey: new Map(),
+    reordererReadyListeners: new Set(),
     lastLauncher: null,
     pending: null,
     pendingTimer: null,
@@ -156,6 +170,39 @@ function resolveMutableJsxRuntime(): MutableJsxRuntime | null {
   return null;
 }
 
+function notifyReordererReady(hub: LauncherHubState, wsKey: string): void {
+  if (hub.reordererReadyListeners.size === 0) return;
+  // Defer past React render so subscribers never trigger setState during another component's render.
+  setTimeout(() => {
+    for (const listener of hub.reordererReadyListeners) {
+      try {
+        listener(wsKey);
+      } catch {
+        // Ignore subscriber errors.
+      }
+    }
+  }, 0);
+}
+
+/**
+ * Fires once Paseo's native atomic tab reorderer becomes available for `wsKey` (e.g. when
+ * `WorkspaceScreen` mounts after `SidebarView` on mobile cold start).
+ */
+export function subscribeWorkspacePaneReorderer(
+  wsKey: string,
+  onReady: () => void,
+): () => void {
+  const hub = getLauncherHub();
+  const normalizedKey = toInternalWorkspaceKey(wsKey);
+  const listener = (readyWsKey: string) => {
+    if (readyWsKey === normalizedKey || readyWsKey === wsKey) onReady();
+  };
+  hub.reordererReadyListeners.add(listener);
+  return () => {
+    hub.reordererReadyListeners.delete(listener);
+  };
+}
+
 /**
  * Atomically reorders a workspace pane's tabs via Paseo's native `reorderTabsInPane` command
  * observed from WorkspaceTabDragScope / WorkspaceDesktopTabsRow. Avoids bouncing tabs through
@@ -168,19 +215,24 @@ export function tryReorderWorkspacePaneTabs(
 ): boolean {
   const hub = getLauncherHub();
   const normalizedKey = toInternalWorkspaceKey(wsKey);
+  const resolvedPaneId =
+    (paneId && paneId !== "main" ? paneId : "") ||
+    hub.focusedPaneIdByWsKey.get(normalizedKey) ||
+    hub.focusedPaneIdByWsKey.get(wsKey) ||
+    paneId;
   const paneReorder =
     hub.paneReorderersByWsKey.get(normalizedKey) ?? hub.paneReorderersByWsKey.get(wsKey);
-  if (paneReorder) {
+  if (paneReorder && resolvedPaneId) {
     try {
-      paneReorder(paneId, [...tabIds]);
+      paneReorder(resolvedPaneId, [...tabIds]);
       return true;
     } catch {
       // Fall through to desktop row reorderer below.
     }
   }
   const rowReorder =
-    hub.desktopRowReorderersByPaneKey.get(`${normalizedKey}\u0000${paneId}`) ??
-    hub.desktopRowReorderersByPaneKey.get(`${wsKey}\u0000${paneId}`);
+    hub.desktopRowReorderersByPaneKey.get(`${normalizedKey}\u0000${resolvedPaneId}`) ??
+    hub.desktopRowReorderersByPaneKey.get(`${wsKey}\u0000${resolvedPaneId}`);
   if (rowReorder) {
     try {
       rowReorder(tabIds.map((tabId) => ({ tabId })));
@@ -300,7 +352,7 @@ function flushPendingIfMatched(hub: LauncherHubState, wsKey: string): void {
 }
 
 function observePaseoWorkspaceProps(hub: LauncherHubState, props: Record<string, unknown>): void {
-  // 1. MobileWorkspaceTabSwitcher: carries onCreateDraftTab (which also relinquishes switch destination).
+  // 1. MobileWorkspaceTabSwitcher: carries onCreateDraftTab + active tab list for mobile sheet drag handles.
   if (
     typeof props.onCreateDraftTab === "function" &&
     typeof props.onCreateTerminal === "function" &&
@@ -309,6 +361,11 @@ function observePaseoWorkspaceProps(hub: LauncherHubState, props: Record<string,
     const wsKey = extractWorkspaceKey(props.workspace);
     if (wsKey) {
       setBounded(hub.draftOpenersByWsKey, wsKey, props.onCreateDraftTab as DraftTabOpener);
+      if (Array.isArray(props.tabs)) {
+        const rawPaneId = typeof props.paneId === "string" ? props.paneId : "";
+        const resolvedPaneId = rawPaneId || hub.focusedPaneIdByWsKey.get(wsKey) || "";
+        recordMobileSwitcherTabs(wsKey, resolvedPaneId, props.tabs);
+      }
       flushPendingIfMatched(hub, wsKey);
     }
   }
@@ -326,11 +383,17 @@ function observePaseoWorkspaceProps(hub: LauncherHubState, props: Record<string,
     return;
   }
 
-  // 3. WorkspaceTabDragScope: carries atomic onReorderTabsInPane(paneId, tabIds).
+  // 3. WorkspaceTabDragScope: carries atomic onReorderTabsInPane(paneId, tabIds) + layout.focusedPaneId.
   if (typeof props.onReorderTabsInPane === "function" && props.workspace) {
     const wsKey = extractWorkspaceKey(props.workspace);
     if (wsKey) {
+      const layoutObj = asRecord(props.layout);
+      if (layoutObj && typeof layoutObj.focusedPaneId === "string" && layoutObj.focusedPaneId) {
+        setBounded(hub.focusedPaneIdByWsKey, wsKey, layoutObj.focusedPaneId);
+      }
+      const wasTracked = hub.paneReorderersByWsKey.has(wsKey);
       setBounded(hub.paneReorderersByWsKey, wsKey, props.onReorderTabsInPane as PaneTabReorderer);
+      if (!wasTracked) notifyReordererReady(hub, wsKey);
     }
   }
 
@@ -343,11 +406,14 @@ function observePaseoWorkspaceProps(hub: LauncherHubState, props: Record<string,
   ) {
     const wsKey = extractWorkspaceKey(props.workspace);
     if (wsKey) {
+      const compositeKey = `${wsKey}\u0000${props.paneId}`;
+      const wasTracked = hub.desktopRowReorderersByPaneKey.has(compositeKey);
       setBounded(
         hub.desktopRowReorderersByPaneKey,
-        `${wsKey}\u0000${props.paneId}`,
+        compositeKey,
         props.onReorderTabs as DesktopTabRowReorderer,
       );
+      if (!wasTracked) notifyReordererReady(hub, wsKey);
     }
   }
 
@@ -357,11 +423,119 @@ function observePaseoWorkspaceProps(hub: LauncherHubState, props: Record<string,
   }
 }
 
+function isWorkspaceTabSwitcherFooter(node: unknown, depth = 0): boolean {
+  if (depth > 2 || !node) return false;
+  if (Array.isArray(node)) {
+    return node.some((child) => isWorkspaceTabSwitcherFooter(child, depth + 1));
+  }
+  if (!isValidElement(node)) return false;
+  const props = asRecord(node.props);
+  if (!props) return false;
+  if (props.testID === "workspace-tab-switcher-new-agent") return true;
+  return isWorkspaceTabSwitcherFooter(props.children, depth + 1);
+}
+
+function containsWorkspaceTabSwitcherFooter(node: unknown, depth = 0): boolean {
+  if (depth > 3 || !node) return false;
+  if (Array.isArray(node)) {
+    return node.some((child) => containsWorkspaceTabSwitcherFooter(child, depth + 1));
+  }
+  if (!isValidElement(node)) return false;
+  const props = asRecord(node.props);
+  if (!props) return false;
+  if (props.footer && isWorkspaceTabSwitcherFooter(props.footer)) return true;
+  return containsWorkspaceTabSwitcherFooter(props.children, depth + 1);
+}
+
+/**
+ * Enhances Paseo's mobile Workspace tabs sheet ONLY on touch devices (never on macOS/desktop):
+ * adds a vertical drag handle symbol beside `...` on each tab row, disables content-panning dismiss
+ * on the Workspace tabs sheet (top handle & backdrop still dismiss), and locks sheet scrolling
+ * strictly while a tab drag handle is held.
+ */
+function enhanceMobileNativeTabElement(
+  orig: JsxFn,
+  type: unknown,
+  props: Record<string, unknown>,
+  key: unknown,
+): unknown | null {
+  if (!isTouchDevice()) return null;
+
+  // A. WorkspaceTabOptionRow inside MobileWorkspaceTabSwitcher.
+  if (
+    props.presentation &&
+    typeof props.presentation === "object" &&
+    isValidElement(props.trailingAccessory)
+  ) {
+    const accProps = asRecord(props.trailingAccessory.props);
+    const menuTestIDBase = accProps?.menuTestIDBase;
+    if (
+      typeof menuTestIDBase === "string" &&
+      menuTestIDBase.startsWith("workspace-tab-menu-")
+    ) {
+      const tabId = menuTestIDBase.slice("workspace-tab-menu-".length);
+      const meta = lookupMobileSwitcherTab(tabId);
+      if (meta) {
+        const enhancedProps: Record<string, unknown> = {
+          ...props,
+          trailingAccessory: createElement(MobileNativeTabTrailing, {
+            wsKey: meta.wsKey,
+            paneId: meta.paneId,
+            tabId,
+            itemKey: meta.itemKey,
+            originalAccessory: props.trailingAccessory,
+          }),
+        };
+        const rowEl = orig(type, enhancedProps, undefined);
+        return createElement(
+          MobileNativeTabRowWrapper,
+          {
+            ...(key !== undefined ? { key: key as string | number } : {}),
+            wsKey: meta.wsKey,
+            paneId: meta.paneId,
+            tabId,
+            children: rowEl as ReactElement,
+          },
+        );
+      }
+    }
+  }
+
+  // B. Combobox mobile sheet body container hosting BottomSheetScrollView for Workspace tabs.
+  if (
+    props.footer &&
+    isWorkspaceTabSwitcherFooter(props.footer) &&
+    Array.isArray(props.children) &&
+    props.children.length >= 2 &&
+    isValidElement(props.children[1])
+  ) {
+    const nextChildren = [...props.children];
+    nextChildren[1] = createElement(MobileTabSheetScrollLock, {
+      scrollElement: props.children[1] as ReactElement<Record<string, unknown>>,
+    });
+    return orig(type, { ...props, children: nextChildren }, key);
+  }
+
+  // C. IsolatedBottomSheetModal hosting Workspace tabs: disable body pan-down so downward drags
+  // on tab handles never pull down or dismiss the sheet (handle bar and backdrop tap still dismiss).
+  if (
+    props.enablePanDownToClose === true &&
+    Array.isArray(props.snapPoints) &&
+    props.enableContentPanningGesture === undefined &&
+    containsWorkspaceTabSwitcherFooter(props.children)
+  ) {
+    return orig(type, { ...props, enableContentPanningGesture: false }, key);
+  }
+
+  return null;
+}
+
 /**
  * Passively observes Paseo's native workspace launcher props via react/jsx-runtime so
  * clicking Agent or Browser from Sidebarly's workspace + menu works on iOS, Android, Desktop, and Web.
  */
 export function installWorkspaceLauncher(): () => void {
+  setMobileNativeReorderExecutor(tryReorderWorkspacePaneTabs);
   const runtime = resolveMutableJsxRuntime();
   if (!runtime) return () => {};
 
@@ -388,6 +562,8 @@ export function installWorkspaceLauncher(): () => void {
       ): unknown {
         if (nextState.refCount > 0 && props && typeof props === "object") {
           observePaseoWorkspaceProps(hub, props);
+          const enhanced = enhanceMobileNativeTabElement(orig, type, props, key);
+          if (enhanced !== null) return enhanced;
         }
         return orig(type, props, key);
       };
@@ -412,6 +588,7 @@ export function installWorkspaceLauncher(): () => void {
     clearPendingWorkspaceNewTabLaunch();
     state!.refCount = Math.max(0, state!.refCount - 1);
     if (state!.refCount === 0 && runtime[PATCH_STATE_KEY] === state) {
+      setMobileNativeReorderExecutor(null);
       // Only unwrap if no newer plugin patched on top; otherwise stay a zero-cost pass-through.
       if (runtime.jsx === state!.wrappedJsx) {
         runtime.jsx = state!.origJsx;

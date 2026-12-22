@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Platform, Pressable, Text, View, type TextInput as NativeTextInput } from "react-native";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -106,7 +106,12 @@ import {
   type RowUrgency,
 } from "./tree-rows";
 import { useSidebarlyPrefs } from "./use-prefs";
+import {
+  notifyMobileTabPinBridgeUpdated,
+  registerMobileTabPinBridge,
+} from "./mobile-native-tabs";
 import { resolveWorkspaceNewTabMenu, useLivePillsNewTabMenu } from "./pills-sync";
+import { TouchDragHandle, TouchDragStore, isTouchDevice } from "./touch-drag";
 import {
   triggerWorkspaceNewTabShortcut,
   webDragContainerProps,
@@ -485,6 +490,12 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
   const [renameDialog, setRenameDialog] = useState<RenameDialogState | null>(null);
   const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState | null>(null);
   const [dragVisual, setDragVisual] = useState<SidebarDragVisualState | null>(null);
+  const touchMode = isTouchDevice();
+  const touchDragStoreRef = useRef<TouchDragStore | null>(null);
+  if (!touchDragStoreRef.current) {
+    touchDragStoreRef.current = new TouchDragStore();
+  }
+  const touchDragStore = touchDragStoreRef.current;
   const [expandedArchivedWs, setExpandedArchivedWs] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
@@ -1758,8 +1769,13 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     [update],
   );
 
+  const activeHostWorkspace =
+    active.workspace && (!ownHostId || active.workspace.hostId === ownHostId)
+      ? active.workspace
+      : null;
+
   useWorkspaceTabSync({
-    activeWorkspace: active.workspace,
+    activeWorkspace: activeHostWorkspace,
     workspaceLayout,
     compact: layout.compact,
     ruleSortedKeys: activeWorkspaceTabModel?.ruleSortedKeys ?? [],
@@ -1767,6 +1783,84 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     pins: activeWorkspaceTabModel?.pins ?? EMPTY_WS_PINS,
     onUpdatePins: handleUpdateWorkspacePins,
   });
+
+  // Bridge Sidebarly's tab-pin system to Paseo's mobile Workspace tabs sheet (touch devices only).
+  const mobileBridgeRefs = useRef({
+    activeWorkspaceRefByKey,
+    activeWorkspace: active.workspace,
+    manualTabPins: settings.manualTabPins,
+    computeWorkspaceTabModel,
+    handleUpdateWorkspacePins,
+    unpinManualTab,
+  });
+  mobileBridgeRefs.current = {
+    activeWorkspaceRefByKey,
+    activeWorkspace: active.workspace,
+    manualTabPins: settings.manualTabPins,
+    computeWorkspaceTabModel,
+    handleUpdateWorkspacePins,
+    unpinManualTab,
+  };
+
+  useEffect(() => {
+    if (!touchMode) return;
+    const resolveSidebarWsKey = (wsKey: string): string | null => {
+      const cur = mobileBridgeRefs.current;
+      if (cur.activeWorkspaceRefByKey.has(wsKey)) return wsKey;
+      for (const ref of cur.activeWorkspaceRefByKey.values()) {
+        if (`${ref.hostId}:${ref.id}` === wsKey) return ref.key;
+      }
+      if (cur.activeWorkspace && `${cur.activeWorkspace.hostId}:${cur.activeWorkspace.id}` === wsKey) {
+        return cur.activeWorkspace.key;
+      }
+      return null;
+    };
+
+    return registerMobileTabPinBridge({
+      accentColor: p.accent,
+      mutedColor: p.foregroundMuted,
+      isPinned: (wsKey, itemKey) => {
+        const sidebarWsKey = resolveSidebarWsKey(wsKey);
+        if (!sidebarWsKey) return false;
+        return Boolean(mobileBridgeRefs.current.manualTabPins[sidebarWsKey]?.[itemKey]);
+      },
+      commitTabDrop: (wsKey, draggedItemKey, targetManagedIndex, prevNeighborItemKey) => {
+        const sidebarWsKey = resolveSidebarWsKey(wsKey);
+        if (!sidebarWsKey) return;
+        const cur = mobileBridgeRefs.current;
+        const model = cur.computeWorkspaceTabModel(sidebarWsKey);
+        const withoutMoved = model.syncedKeys.filter((k) => k !== draggedItemKey);
+        let fullTargetIndex = 0;
+        if (prevNeighborItemKey) {
+          const neighborIdx = withoutMoved.indexOf(prevNeighborItemKey);
+          fullTargetIndex =
+            neighborIdx >= 0
+              ? neighborIdx + 1
+              : Math.min(targetManagedIndex, withoutMoved.length);
+        }
+        const nextPins = applyManualDragMove({
+          currentOrder: model.syncedKeys,
+          movedKey: draggedItemKey,
+          targetIndex: fullTargetIndex,
+          ruleSortedKeys: model.ruleSortedKeys,
+          existingPins: model.pins,
+        });
+        if (nextPins !== null) {
+          cur.handleUpdateWorkspacePins(sidebarWsKey, nextPins);
+        }
+      },
+      unpinTab: (wsKey, itemKey) => {
+        const sidebarWsKey = resolveSidebarWsKey(wsKey);
+        if (!sidebarWsKey) return;
+        mobileBridgeRefs.current.unpinManualTab(sidebarWsKey, itemKey);
+      },
+    });
+  }, [touchMode, p.accent, p.foregroundMuted]);
+
+  useEffect(() => {
+    if (!touchMode) return;
+    notifyMobileTabPinBridgeUpdated();
+  }, [touchMode, settings.manualTabPins]);
 
   // Active-tab timestamps per workspace (max lastActivityAt / min createdAt across active sessions, terminals, and drafts).
   const workspaceActiveTimes = useMemo(() => {
@@ -3573,7 +3667,8 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     const wsDragScope = `ws:${options.keyPrefix}`;
     const wsPinsForScope = settings.manualWorkspacePins[options.wsOrderScopeKey] ?? EMPTY_WS_PINS;
     const isWsOrderPinned = Boolean(wsPinsForScope[wsRef.key]);
-    const canDragWorkspace = !isFiltering && !layout.compact && options.wsCurrentOrderKeys.length > 1;
+    const canDragWorkspace =
+      !isFiltering && (touchMode || !layout.compact) && options.wsCurrentOrderKeys.length > 1;
     const isWsDragging = dragVisual?.scope === wsDragScope && dragVisual.dragKey === wsRef.key;
     const showWsDropBefore =
       dragVisual?.scope === wsDragScope &&
@@ -3583,24 +3678,42 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
       dragVisual?.scope === wsDragScope &&
       dragVisual.overKey === wsRef.key &&
       dragVisual.position === "after";
+    const commitWorkspaceDrop = (dragKey: string, targetIndex: number) => {
+      const nextPins = applyManualDragMove({
+        currentOrder: options.wsCurrentOrderKeys,
+        movedKey: dragKey,
+        targetIndex,
+        ruleSortedKeys: options.wsRuleSortedKeys,
+        existingPins: wsPinsForScope,
+      });
+      if (nextPins !== null) {
+        handleUpdateProjectWorkspacePins(options.wsOrderScopeKey, nextPins);
+      }
+    };
     const wsDragHandle = webDragHandleProps({
-      enabled: canDragWorkspace,
+      enabled: canDragWorkspace && !touchMode,
       scope: wsDragScope,
       itemKey: wsRef.key,
       onVisualChange: setDragVisual,
-      onCommitDrop: (dragKey, targetIndex) => {
-        const nextPins = applyManualDragMove({
-          currentOrder: options.wsCurrentOrderKeys,
-          movedKey: dragKey,
-          targetIndex,
-          ruleSortedKeys: options.wsRuleSortedKeys,
-          existingPins: wsPinsForScope,
-        });
-        if (nextPins !== null) {
-          handleUpdateProjectWorkspacePins(options.wsOrderScopeKey, nextPins);
-        }
-      },
+      onCommitDrop: commitWorkspaceDrop,
     });
+    const wsTouchDragHandle =
+      canDragWorkspace && touchMode ? (
+        <TouchDragHandle
+          store={touchDragStore}
+          scope={wsDragScope}
+          itemKey={wsRef.key}
+          orderedKeys={options.wsCurrentOrderKeys}
+          rowGap={g.rowGap}
+          defaultRowHeight={g.rowHeight}
+          color={p.foregroundMuted}
+          activeColor={p.accent}
+          isDragging={isWsDragging}
+          accessibilityLabel="Drag workspace to reorder"
+          onVisualChange={setDragVisual}
+          onCommitDrop={commitWorkspaceDrop}
+        />
+      ) : undefined;
 
     // Group each top-level tab (depth === 2) together with any nested sub-agent children (depth >= 3)
     // so dragging a parent session moves its nested sub-agents cleanly as one unit.
@@ -3614,12 +3727,14 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     }
 
     const tabDragScope = `tab:${options.keyPrefix}:${wsRef.key}`;
-    const canDragTabs = !isFiltering && !layout.compact && tabBlocks.length > 1;
+    const canDragTabs = !isFiltering && (touchMode || !layout.compact) && tabBlocks.length > 1;
+    const orderedTabBlockKeys = tabBlocks.map((b) => b.head.itemKey);
 
     const renderTabRow = (
       row: UnifiedRow,
       isDraggingRow: boolean,
       dragHandle?: Record<string, unknown>,
+      touchHandle?: ReactNode,
     ) => {
       const isManualPinned = Boolean(model.pins[row.itemKey]);
       if (row.kind === "session") {
@@ -3632,6 +3747,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
             isManualPinned={row.canManualPin && isManualPinned}
             isDragging={isDraggingRow}
             dragHandleProps={dragHandle}
+            touchDragHandle={touchHandle}
             compact={layout.compact}
             g={g}
             p={p}
@@ -3657,6 +3773,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
             isManualPinned={isManualPinned}
             isDragging={isDraggingRow}
             dragHandleProps={dragHandle}
+            touchDragHandle={touchHandle}
             compact={layout.compact}
             g={g}
             p={p}
@@ -3678,6 +3795,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
           isManualPinned={isManualPinned}
           isDragging={isDraggingRow}
           dragHandleProps={dragHandle}
+          touchDragHandle={touchHandle}
           compact={layout.compact}
           g={g}
           p={p}
@@ -3697,7 +3815,12 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
       <View
         key={`${options.keyPrefix}:${wsRef.key}`}
         style={{ gap: g.rowGap }}
-        {...(canDragWorkspace ? webDragContainerProps(wsDragScope, wsRef.key) : {})}
+        onLayout={
+          canDragWorkspace && touchMode
+            ? (ev) => touchDragStore.registerHeight(wsDragScope, wsRef.key, ev.nativeEvent.layout.height)
+            : undefined
+        }
+        {...(canDragWorkspace && !touchMode ? webDragContainerProps(wsDragScope, wsRef.key) : {})}
       >
         {showWsDropBefore ? <DropIndicator depth={1} g={g} p={p} /> : null}
         <WorkspaceGroupRow
@@ -3712,6 +3835,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
           isManualOrderPinned={isWsOrderPinned}
           isDragging={isWsDragging}
           dragHandleProps={wsDragHandle}
+          touchDragHandle={wsTouchDragHandle}
           compact={layout.compact}
           g={g}
           p={p}
@@ -3750,33 +3874,63 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
                 dragVisual?.scope === tabDragScope &&
                 dragVisual.overKey === itemKey &&
                 dragVisual.position === "after";
+              const commitTabDrop = (dragKey: string, targetIndex: number) => {
+                const nextPins = applyManualDragMove({
+                  currentOrder: model.syncedKeys,
+                  movedKey: dragKey,
+                  targetIndex,
+                  ruleSortedKeys: model.ruleSortedKeys,
+                  existingPins: model.pins,
+                });
+                if (nextPins !== null) {
+                  handleUpdateWorkspacePins(wsRef.key, nextPins);
+                }
+              };
               const tabDragHandle = webDragHandleProps({
-                enabled: canDragTabs,
+                enabled: canDragTabs && !touchMode,
                 scope: tabDragScope,
                 itemKey,
                 onVisualChange: setDragVisual,
-                onCommitDrop: (dragKey, targetIndex) => {
-                  const nextPins = applyManualDragMove({
-                    currentOrder: model.syncedKeys,
-                    movedKey: dragKey,
-                    targetIndex,
-                    ruleSortedKeys: model.ruleSortedKeys,
-                    existingPins: model.pins,
-                  });
-                  if (nextPins !== null) {
-                    handleUpdateWorkspacePins(wsRef.key, nextPins);
-                  }
-                },
+                onCommitDrop: commitTabDrop,
               });
+              const tabTouchDragHandle =
+                canDragTabs && touchMode ? (
+                  <TouchDragHandle
+                    store={touchDragStore}
+                    scope={tabDragScope}
+                    itemKey={itemKey}
+                    orderedKeys={orderedTabBlockKeys}
+                    rowGap={g.rowGap}
+                    defaultRowHeight={g.rowHeight}
+                    color={p.foregroundMuted}
+                    activeColor={p.accent}
+                    isDragging={isTabDragging}
+                    accessibilityLabel="Drag tab to reorder"
+                    onVisualChange={setDragVisual}
+                    onCommitDrop={commitTabDrop}
+                  />
+                ) : undefined;
 
               return (
                 <View
                   key={`${options.keyPrefix}:blk:${itemKey}`}
                   style={{ gap: g.rowGap }}
-                  {...(canDragTabs ? webDragContainerProps(tabDragScope, itemKey) : {})}
+                  onLayout={
+                    canDragTabs && touchMode
+                      ? (ev) =>
+                          touchDragStore.registerHeight(
+                            tabDragScope,
+                            itemKey,
+                            ev.nativeEvent.layout.height,
+                          )
+                      : undefined
+                  }
+                  {...(canDragTabs && !touchMode
+                    ? webDragContainerProps(tabDragScope, itemKey)
+                    : {})}
                 >
                   {showTabDropBefore ? <DropIndicator depth={2} g={g} p={p} /> : null}
-                  {renderTabRow(block.head, isTabDragging, tabDragHandle)}
+                  {renderTabRow(block.head, isTabDragging, tabDragHandle, tabTouchDragHandle)}
                   {block.children.map((child) => renderTabRow(child, isTabDragging))}
                   {showTabDropAfter ? <DropIndicator depth={2} g={g} p={p} /> : null}
                 </View>
@@ -4053,6 +4207,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
 
       <ScrollView
         style={{ flex: 1 }}
+        scrollEnabled={!(touchMode && dragVisual !== null)}
         contentContainerStyle={{
           paddingTop: settings.showSearchBar || topStatusSessions.length > 0 ? 2 : 6,
           paddingBottom: 18,
@@ -4094,7 +4249,8 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
             multiHost && proj.ref ? (hostLabelById.get(proj.ref.hostId) ?? null) : null;
           const urgency = projectUrgencyMap.get(proj.key) ?? "none";
           const isProjPinned = Boolean(settings.manualProjectPins[proj.key]);
-          const canDragProjects = !isFiltering && !layout.compact && visibleProjects.length > 1;
+          const canDragProjects =
+            !isFiltering && (touchMode || !layout.compact) && visibleProjects.length > 1;
           const isProjDragging =
             dragVisual?.scope === PROJECT_DRAG_SCOPE && dragVisual.dragKey === proj.key;
           const showProjDropBefore =
@@ -4105,24 +4261,43 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
             dragVisual?.scope === PROJECT_DRAG_SCOPE &&
             dragVisual.overKey === proj.key &&
             dragVisual.position === "after";
+          const orderedProjectKeys = orderedProjects.map((item) => item.key);
+          const commitProjectDrop = (dragKey: string, targetIndex: number) => {
+            const nextPins = applyManualDragMove({
+              currentOrder: orderedProjectKeys,
+              movedKey: dragKey,
+              targetIndex,
+              ruleSortedKeys: ruleSortedProjectKeys,
+              existingPins: settings.manualProjectPins,
+            });
+            if (nextPins !== null) {
+              handleUpdateProjectPins(nextPins);
+            }
+          };
           const projDragHandle = webDragHandleProps({
-            enabled: canDragProjects,
+            enabled: canDragProjects && !touchMode,
             scope: PROJECT_DRAG_SCOPE,
             itemKey: proj.key,
             onVisualChange: setDragVisual,
-            onCommitDrop: (dragKey, targetIndex) => {
-              const nextPins = applyManualDragMove({
-                currentOrder: orderedProjects.map((item) => item.key),
-                movedKey: dragKey,
-                targetIndex,
-                ruleSortedKeys: ruleSortedProjectKeys,
-                existingPins: settings.manualProjectPins,
-              });
-              if (nextPins !== null) {
-                handleUpdateProjectPins(nextPins);
-              }
-            },
+            onCommitDrop: commitProjectDrop,
           });
+          const projTouchDragHandle =
+            canDragProjects && touchMode ? (
+              <TouchDragHandle
+                store={touchDragStore}
+                scope={PROJECT_DRAG_SCOPE}
+                itemKey={proj.key}
+                orderedKeys={orderedProjectKeys}
+                rowGap={g.sectionGap}
+                defaultRowHeight={g.rowHeight}
+                color={p.foregroundMuted}
+                activeColor={p.accent}
+                isDragging={isProjDragging}
+                accessibilityLabel="Drag project to reorder"
+                onVisualChange={setDragVisual}
+                onCommitDrop={commitProjectDrop}
+              />
+            ) : undefined;
           const projWsRuleKeys = (
             ruleSortedWorkspacesByProjectMap.get(proj.key) ?? proj.workspaces
           ).map((w) => w.key);
@@ -4132,7 +4307,19 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
             <View
               key={proj.key}
               style={{ gap: g.rowGap }}
-              {...(canDragProjects ? webDragContainerProps(PROJECT_DRAG_SCOPE, proj.key) : {})}
+              onLayout={
+                canDragProjects && touchMode
+                  ? (ev) =>
+                      touchDragStore.registerHeight(
+                        PROJECT_DRAG_SCOPE,
+                        proj.key,
+                        ev.nativeEvent.layout.height,
+                      )
+                  : undefined
+              }
+              {...(canDragProjects && !touchMode
+                ? webDragContainerProps(PROJECT_DRAG_SCOPE, proj.key)
+                : {})}
             >
               {showProjDropBefore ? <DropIndicator depth={0} g={g} p={p} /> : null}
               {proj.ref ? (
@@ -4145,6 +4332,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
                   isManualPinned={isProjPinned}
                   isDragging={isProjDragging}
                   dragHandleProps={projDragHandle}
+                  touchDragHandle={projTouchDragHandle}
                   compact={layout.compact}
                   g={g}
                   p={p}
@@ -4176,6 +4364,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
                   isManualPinned={isProjPinned}
                   isDragging={isProjDragging}
                   dragHandleProps={projDragHandle}
+                  touchDragHandle={projTouchDragHandle}
                   compact={layout.compact}
                   g={g}
                   p={p}

@@ -8,7 +8,10 @@ import type {
 } from "@getpaseo/plugin/client";
 import type { ManualTabPin, SortMode, WorkspaceManualTabPins } from "../shared/settings";
 import { scheduleScrollActiveWorkspaceTabIntoView } from "./web";
-import { tryReorderWorkspacePaneTabs } from "./workspace-launcher";
+import {
+  subscribeWorkspacePaneReorderer,
+  tryReorderWorkspacePaneTabs,
+} from "./workspace-launcher";
 import type { WorkspaceLayoutGetter } from "./workspace-layout";
 
 export interface SortableTabMeta {
@@ -453,10 +456,13 @@ function buildTabMap(state: PluginWorkspaceLayoutState): Map<string, PluginLayou
 }
 
 /**
- * Synchronizes the active workspace's top tab bar with Sidebarly's Tabs sort order + manual pins:
- * - Reorders session & terminal tabs in every main pane synchronously (leaving non-session/terminal tabs in place).
- * - Detects when the user manually drags a session/terminal tab in the top bar and pins ONLY that tab.
- * - Releases the pin automatically if the user drags it back to its rule spot or clicks Unpin in the sidebar.
+ * Synchronizes the active workspace's tabs (desktop top tab bar and mobile Workspace tabs sheet)
+ * with Sidebarly's Tabs sort order + manual pins:
+ * - Reorders session, draft, and terminal tabs in every main pane synchronously (leaving other tabs in place).
+ * - On desktop/wide layouts (`!compact`), detects when the user manually drags a tab in the top bar
+ *   and pins ONLY that tab; on compact/mobile layouts (where Workspace tabs has no drag reorder),
+ *   re-enforces Sidebarly's order without creating spurious manual pins.
+ * - Releases a pin automatically if the user drags it back to its rule spot or clicks Unpin in the sidebar.
  */
 export function useWorkspaceTabSync(input: {
   activeWorkspace: WorkspaceRef | null;
@@ -487,6 +493,7 @@ export function useWorkspaceTabSync(input: {
   // Keep latest values in refs so the layout subscription stays stable without churn.
   const latestRef = useRef({
     workspaceKey,
+    compact,
     ruleSortedKeys,
     syncedItemOrder,
     pins,
@@ -494,16 +501,17 @@ export function useWorkspaceTabSync(input: {
   });
   latestRef.current = {
     workspaceKey,
+    compact,
     ruleSortedKeys,
     syncedItemOrder,
     pins,
     onUpdatePins,
   };
 
-  // Subscribe to top-bar layout changes for the active workspace to detect manual drags & new tabs.
+  // Subscribe to layout changes for the active workspace to detect manual drags (wide) & tab/order changes.
   useEffect(() => {
     lastObservedByPaneRef.current = new Map();
-    if (!workspaceLayout || !workspaceId || !workspaceKey || compact) return;
+    if (!workspaceLayout || !workspaceId || !workspaceKey) return;
 
     let handle: PluginWorkspaceLayout;
     try {
@@ -512,7 +520,7 @@ export function useWorkspaceTabSync(input: {
       return;
     }
 
-    const unsubscribe = handle.subscribe(() => {
+    const unsubscribeLayout = handle.subscribe(() => {
       if (isSyncingRef.current) return;
       let state: PluginWorkspaceLayoutState;
       try {
@@ -541,7 +549,7 @@ export function useWorkspaceTabSync(input: {
         }
         if (sameSequence(prevKeys, currKeys)) continue;
 
-        if (isPermutation(prevKeys, currKeys) && cur.workspaceKey) {
+        if (!cur.compact && isPermutation(prevKeys, currKeys) && cur.workspaceKey) {
           const updatedPins = detectManualMove({
             prevOpenKeys: prevKeys,
             currOpenKeys: currKeys,
@@ -554,7 +562,7 @@ export function useWorkspaceTabSync(input: {
             cur.onUpdatePins(cur.workspaceKey, updatedPins);
           }
         } else {
-          // Tab added or closed in this pane -> let sync effect align order cleanly.
+          // Tab added, closed, or reordered by host reconciliation (e.g. mobile compact mode) -> align cleanly.
           detectedTabSetChange = true;
         }
       }
@@ -564,13 +572,20 @@ export function useWorkspaceTabSync(input: {
       }
     });
 
-    return unsubscribe;
-  }, [workspaceLayout, workspaceId, workspaceKey, compact]);
+    const unsubscribeReorderer = subscribeWorkspacePaneReorderer(workspaceKey, () => {
+      setLayoutTick((n) => n + 1);
+    });
+
+    return () => {
+      unsubscribeLayout();
+      unsubscribeReorderer();
+    };
+  }, [workspaceLayout, workspaceId, workspaceKey]);
 
   // Apply synchronized order to every main pane whenever sort order, pins, or open tabs change.
   const syncedSignature = syncedItemOrder.join("\u0000");
   useEffect(() => {
-    if (!workspaceLayout || !workspaceId || compact || syncedItemOrder.length <= 1) return;
+    if (!workspaceLayout || !workspaceId || syncedItemOrder.length <= 1) return;
 
     let cancelScroll: (() => void) | null = null;
     let verifyTimer: ReturnType<typeof setTimeout> | null = null;
@@ -617,14 +632,14 @@ export function useWorkspaceTabSync(input: {
       return movedAny;
     };
 
-    if (runSync()) {
+    if (runSync() && !compact) {
       cancelScroll = scheduleScrollActiveWorkspaceTabIntoView();
     }
 
     // One-shot follow-up verify catches late pane mount / Paseo reconciliation right after new tab open.
     verifyTimer = setTimeout(() => {
       verifyTimer = null;
-      if (runSync()) {
+      if (runSync() && !compact) {
         cancelScroll?.();
         cancelScroll = scheduleScrollActiveWorkspaceTabIntoView();
       }

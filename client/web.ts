@@ -65,6 +65,7 @@ interface WebWindow {
   innerHeight?: number;
   navigator?: WebNavigator;
   KeyboardEvent?: WebKeyboardEventCtor;
+  matchMedia?(query: string): { matches: boolean };
   requestAnimationFrame?(cb: () => void): number;
   cancelAnimationFrame?(id: number): void;
   addEventListener(type: string, listener: (event: any) => void, options?: boolean | { capture?: boolean }): void;
@@ -74,6 +75,16 @@ interface WebWindow {
 
 declare const window: WebWindow | undefined;
 declare const document: WebDocument | undefined;
+
+/** True only on touch-first web browsers; always false on macOS / desktop mouse environments. */
+export function isCoarsePointerWeb(): boolean {
+  if (Platform.OS !== "web" || typeof window === "undefined") return false;
+  try {
+    return typeof window.matchMedia === "function" && window.matchMedia("(pointer: coarse)").matches;
+  } catch {
+    return false;
+  }
+}
 
 export function getViewportSize(): { width: number; height: number } {
   if (Platform.OS === "web" && typeof window !== "undefined") {

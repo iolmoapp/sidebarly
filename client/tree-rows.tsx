@@ -561,6 +561,7 @@ interface ProjectHeaderBaseProps {
   isManualPinned?: boolean;
   isDragging?: boolean;
   dragHandleProps?: Record<string, unknown>;
+  touchDragHandle?: ReactNode;
   g: SidebarGeometry;
   p: SidebarPalette;
   onToggle(): void;
@@ -583,6 +584,7 @@ function ProjectHeaderBase({
   isManualPinned = false,
   isDragging = false,
   dragHandleProps,
+  touchDragHandle,
   g,
   p,
   onToggle,
@@ -705,6 +707,7 @@ function ProjectHeaderBase({
             size={14}
           />
         ) : null}
+        {touchDragHandle}
       </Pressable>
     </View>
   );
@@ -721,6 +724,7 @@ export const ProjectHeaderRow = memo(function ProjectHeaderRow({
   isManualPinned = false,
   isDragging = false,
   dragHandleProps,
+  touchDragHandle,
   g,
   p,
   onToggle,
@@ -739,6 +743,7 @@ export const ProjectHeaderRow = memo(function ProjectHeaderRow({
   isManualPinned?: boolean;
   isDragging?: boolean;
   dragHandleProps?: Record<string, unknown>;
+  touchDragHandle?: ReactNode;
   g: SidebarGeometry;
   p: SidebarPalette;
   onToggle(): void;
@@ -767,6 +772,7 @@ export const ProjectHeaderRow = memo(function ProjectHeaderRow({
       isManualPinned={isManualPinned}
       isDragging={isDragging}
       dragHandleProps={dragHandleProps}
+      touchDragHandle={touchDragHandle}
       g={g}
       p={p}
       onToggle={onToggle}
@@ -791,6 +797,7 @@ export const SectionHeaderRow = memo(function SectionHeaderRow({
   isManualPinned = false,
   isDragging = false,
   dragHandleProps,
+  touchDragHandle,
   g,
   p,
   onToggle,
@@ -808,6 +815,7 @@ export const SectionHeaderRow = memo(function SectionHeaderRow({
   isManualPinned?: boolean;
   isDragging?: boolean;
   dragHandleProps?: Record<string, unknown>;
+  touchDragHandle?: ReactNode;
   g: SidebarGeometry;
   p: SidebarPalette;
   onToggle(): void;
@@ -832,6 +840,7 @@ export const SectionHeaderRow = memo(function SectionHeaderRow({
       isManualPinned={isManualPinned}
       isDragging={isDragging}
       dragHandleProps={dragHandleProps}
+      touchDragHandle={touchDragHandle}
       g={g}
       p={p}
       onToggle={onToggle}
@@ -895,6 +904,7 @@ export const WorkspaceGroupRow = memo(function WorkspaceGroupRow({
   isManualOrderPinned = false,
   isDragging = false,
   dragHandleProps,
+  touchDragHandle,
   compact,
   g,
   p,
@@ -919,6 +929,7 @@ export const WorkspaceGroupRow = memo(function WorkspaceGroupRow({
   isManualOrderPinned?: boolean;
   isDragging?: boolean;
   dragHandleProps?: Record<string, unknown>;
+  touchDragHandle?: ReactNode;
   compact: boolean;
   g: SidebarGeometry;
   p: SidebarPalette;
@@ -1205,6 +1216,7 @@ export const WorkspaceGroupRow = memo(function WorkspaceGroupRow({
               />
             </View>
           ) : null}
+          {touchDragHandle}
         </View>
       </Pressable>
     </View>
@@ -1218,6 +1230,7 @@ export const SessionRow = memo(function SessionRow({
   isManualPinned,
   isDragging = false,
   dragHandleProps,
+  touchDragHandle,
   compact,
   g,
   p,
@@ -1235,6 +1248,7 @@ export const SessionRow = memo(function SessionRow({
   isManualPinned: boolean;
   isDragging?: boolean;
   dragHandleProps?: Record<string, unknown>;
+  touchDragHandle?: ReactNode;
   compact: boolean;
   g: SidebarGeometry;
   p: SidebarPalette;
@@ -1406,6 +1420,7 @@ export const SessionRow = memo(function SessionRow({
             />
           ) : null}
           <StatusDot urgency={urgency} p={p} />
+          {touchDragHandle}
         </View>
       </Pressable>
     </View>
@@ -1419,6 +1434,7 @@ export const TerminalRow = memo(function TerminalRow({
   isManualPinned,
   isDragging = false,
   dragHandleProps,
+  touchDragHandle,
   compact,
   g,
   p,
@@ -1435,6 +1451,7 @@ export const TerminalRow = memo(function TerminalRow({
   isManualPinned: boolean;
   isDragging?: boolean;
   dragHandleProps?: Record<string, unknown>;
+  touchDragHandle?: ReactNode;
   compact: boolean;
   g: SidebarGeometry;
   p: SidebarPalette;
@@ -1564,6 +1581,7 @@ export const TerminalRow = memo(function TerminalRow({
               p={p}
             />
           ) : null}
+          {touchDragHandle}
         </View>
       </Pressable>
     </View>
@@ -1577,6 +1595,7 @@ export const DraftTabRow = memo(function DraftTabRow({
   isManualPinned,
   isDragging = false,
   dragHandleProps,
+  touchDragHandle,
   compact,
   g,
   p,
@@ -1591,6 +1610,7 @@ export const DraftTabRow = memo(function DraftTabRow({
   isManualPinned: boolean;
   isDragging?: boolean;
   dragHandleProps?: Record<string, unknown>;
+  touchDragHandle?: ReactNode;
   compact: boolean;
   g: SidebarGeometry;
   p: SidebarPalette;
@@ -1712,6 +1732,7 @@ export const DraftTabRow = memo(function DraftTabRow({
               p={p}
             />
           ) : null}
+          {touchDragHandle}
         </View>
       </Pressable>
     </View>
