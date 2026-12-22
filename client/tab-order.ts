@@ -7,6 +7,8 @@ import type {
   WorkspaceRef,
 } from "@getpaseo/plugin/client";
 import type { ManualTabPin, SortMode, WorkspaceManualTabPins } from "../shared/settings";
+import { scheduleScrollActiveWorkspaceTabIntoView } from "./web";
+import { tryReorderWorkspacePaneTabs } from "./workspace-launcher";
 import type { WorkspaceLayoutGetter } from "./workspace-layout";
 
 export interface SortableTabMeta {
@@ -268,6 +270,73 @@ export function detectManualMove(input: {
 }
 
 /**
+ * Applies an explicit drag-and-drop move inside the sidebar using the exact same pin rules as
+ * top-bar dragging: pins ONLY the dragged item, keeps other existing pins coherent, and
+ * automatically unpins any item that lands back at its natural rule-sorted position.
+ */
+export function applyManualDragMove(input: {
+  currentOrder: readonly string[];
+  movedKey: string;
+  targetIndex: number;
+  ruleSortedKeys: readonly string[];
+  existingPins: WorkspaceManualTabPins;
+  now?: number;
+}): Record<string, ManualTabPin> | null {
+  const { currentOrder, movedKey, ruleSortedKeys, existingPins } = input;
+  const fromIndex = currentOrder.indexOf(movedKey);
+  if (fromIndex < 0) return null;
+
+  const clampedTarget = Math.max(0, Math.min(input.targetIndex, currentOrder.length - 1));
+  if (clampedTarget === fromIndex) return null;
+
+  const nextOrder = currentOrder.filter((k) => k !== movedKey);
+  nextOrder.splice(clampedTarget, 0, movedKey);
+
+  const now = input.now ?? Date.now();
+  const nextPins: Record<string, ManualTabPin> = { ...existingPins };
+
+  const withoutMovedPin: Record<string, ManualTabPin> = { ...nextPins };
+  delete withoutMovedPin[movedKey];
+  if (sameSequence(computeSyncedOrder(ruleSortedKeys, withoutMovedPin), nextOrder)) {
+    delete nextPins[movedKey];
+  } else {
+    nextPins[movedKey] = {
+      index: clampedTarget,
+      pinnedAt: now,
+    };
+  }
+
+  // Keep every other pinned item aligned to its index in `nextOrder`.
+  for (const pinnedKey of Object.keys(nextPins)) {
+    if (pinnedKey === movedKey) continue;
+    const idx = nextOrder.indexOf(pinnedKey);
+    if (idx >= 0) {
+      nextPins[pinnedKey] = {
+        ...nextPins[pinnedKey]!,
+        index: idx,
+      };
+    }
+  }
+
+  // Drop any now-redundant pins whose removal still produces `nextOrder`.
+  let pruned = true;
+  while (pruned) {
+    pruned = false;
+    for (const key of Object.keys(nextPins)) {
+      const candidate: Record<string, ManualTabPin> = { ...nextPins };
+      delete candidate[key];
+      if (sameSequence(computeSyncedOrder(ruleSortedKeys, candidate), nextOrder)) {
+        delete nextPins[key];
+        pruned = true;
+        break;
+      }
+    }
+  }
+
+  return nextPins;
+}
+
+/**
  * Keeps non-session/non-terminal tabs (files, diffs, plugins, browsers, etc.) at their exact
  * slot indices, and fills the session/terminal slots with `syncedItemOrder`.
  */
@@ -324,6 +393,7 @@ function readPaneManagedKeys(
 }
 
 function applyPaneOrder(
+  workspaceKey: string | null,
   layout: PluginWorkspaceLayout,
   pane: PluginPane,
   desiredTabIds: readonly string[],
@@ -333,12 +403,17 @@ function applyPaneOrder(
   const current = pane.tabIds;
   if (sameSequence(current, desiredTabIds)) return false;
 
+  // Primary path: Paseo's native atomic reorderTabsInPane (zero Explorer bounces, works with Browser/plugin tabs).
+  if (workspaceKey && tryReorderWorkspacePaneTabs(workspaceKey, pane.id, desiredTabIds)) {
+    return true;
+  }
+
   let firstDiff = 0;
   while (firstDiff < current.length && current[firstDiff] === desiredTabIds[firstDiff]) {
     firstDiff += 1;
   }
 
-  // Never bounce a tab that does not allow Explorer (e.g. paseo/browser or workspace-only plugin panels).
+  // Fallback path: never bounce a tab that does not allow Explorer (e.g. paseo/browser or workspace-only plugin panels).
   let lastUnmovable = -1;
   for (let i = firstDiff; i < desiredTabIds.length; i += 1) {
     const tab = tabById.get(desiredTabIds[i]!);
@@ -497,42 +572,69 @@ export function useWorkspaceTabSync(input: {
   useEffect(() => {
     if (!workspaceLayout || !workspaceId || compact || syncedItemOrder.length <= 1) return;
 
-    let handle: PluginWorkspaceLayout;
-    let state: PluginWorkspaceLayoutState;
-    try {
-      handle = workspaceLayout(workspaceId);
-      state = handle.get();
-    } catch {
-      return;
-    }
+    let cancelScroll: (() => void) | null = null;
+    let verifyTimer: ReturnType<typeof setTimeout> | null = null;
 
-    const tabById = buildTabMap(state);
-    const prevFocusedTabId = state.focusedTabId;
-
-    isSyncingRef.current = true;
-    try {
-      for (const pane of state.panes) {
-        if (pane.kind !== "main") continue;
-        const desired = buildDesiredPaneTabIds(pane.tabIds, tabById, syncedItemOrder);
-        applyPaneOrder(handle, pane, desired, tabById, prevFocusedTabId);
-      }
-    } finally {
-      // Snapshot the final post-sync pane orders before releasing the drag-detection guard.
+    const runSync = (): boolean => {
+      let handle: PluginWorkspaceLayout;
+      let state: PluginWorkspaceLayoutState;
       try {
-        const after = handle.get();
-        const afterTabMap = buildTabMap(after);
-        const nextObserved = new Map<string, string[]>();
-        for (const pane of after.panes) {
-          if (pane.kind !== "main") continue;
-          nextObserved.set(pane.id, readPaneManagedKeys(pane, afterTabMap));
-        }
-        lastObservedByPaneRef.current = nextObserved;
+        handle = workspaceLayout(workspaceId);
+        state = handle.get();
       } catch {
-        // Ignore if workspace became unavailable mid-unmount.
+        return false;
       }
-      isSyncingRef.current = false;
+
+      const tabById = buildTabMap(state);
+      const prevFocusedTabId = state.focusedTabId;
+      let movedAny = false;
+
+      isSyncingRef.current = true;
+      try {
+        for (const pane of state.panes) {
+          if (pane.kind !== "main") continue;
+          const desired = buildDesiredPaneTabIds(pane.tabIds, tabById, syncedItemOrder);
+          if (applyPaneOrder(workspaceKey, handle, pane, desired, tabById, prevFocusedTabId)) {
+            movedAny = true;
+          }
+        }
+      } finally {
+        // Snapshot the final post-sync pane orders before releasing the drag-detection guard.
+        try {
+          const after = handle.get();
+          const afterTabMap = buildTabMap(after);
+          const nextObserved = new Map<string, string[]>();
+          for (const pane of after.panes) {
+            if (pane.kind !== "main") continue;
+            nextObserved.set(pane.id, readPaneManagedKeys(pane, afterTabMap));
+          }
+          lastObservedByPaneRef.current = nextObserved;
+        } catch {
+          // Ignore if workspace became unavailable mid-unmount.
+        }
+        isSyncingRef.current = false;
+      }
+      return movedAny;
+    };
+
+    if (runSync()) {
+      cancelScroll = scheduleScrollActiveWorkspaceTabIntoView();
     }
+
+    // One-shot follow-up verify catches late pane mount / Paseo reconciliation right after new tab open.
+    verifyTimer = setTimeout(() => {
+      verifyTimer = null;
+      if (runSync()) {
+        cancelScroll?.();
+        cancelScroll = scheduleScrollActiveWorkspaceTabIntoView();
+      }
+    }, 60);
+
+    return () => {
+      cancelScroll?.();
+      if (verifyTimer !== null) clearTimeout(verifyTimer);
+    };
     // `syncedSignature` captures every order change; `layoutTick` fires when tabs open/close.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [workspaceLayout, workspaceId, compact, syncedSignature, layoutTick]);
+  }, [workspaceLayout, workspaceId, workspaceKey, compact, syncedSignature, layoutTick]);
 }

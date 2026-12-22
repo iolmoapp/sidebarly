@@ -13,7 +13,52 @@ import {
 import type { WorkspaceIndicator } from "@getpaseo/plugin";
 import { Icon, ProjectIcon, ProviderIcon } from "@getpaseo/plugin/client/ui";
 import type { SidebarGeometry, SidebarPalette } from "./theme";
-import { webContextMenuProps } from "./web";
+import { webContextMenuProps, webNoDragProps } from "./web";
+
+export function DropIndicator({
+  depth,
+  g,
+  p,
+}: {
+  depth: number;
+  g: SidebarGeometry;
+  p: SidebarPalette;
+}) {
+  const left = depth === 0 ? 10 : g.railBaseX + depth * g.indentStep - 12;
+  return (
+    <View
+      pointerEvents="none"
+      style={{
+        position: "relative",
+        height: 0,
+        zIndex: 20,
+      }}
+    >
+      <View
+        style={{
+          position: "absolute",
+          left,
+          right: 10,
+          top: -1,
+          height: 2,
+          borderRadius: 1,
+          backgroundColor: p.accent,
+        }}
+      />
+      <View
+        style={{
+          position: "absolute",
+          left: left - 3,
+          top: -3,
+          width: 6,
+          height: 6,
+          borderRadius: 3,
+          backgroundColor: p.accent,
+        }}
+      />
+    </View>
+  );
+}
 
 export type RowUrgency =
   | "permission"
@@ -247,6 +292,7 @@ function ActionIconButton({
   const [hovered, setHovered] = useState(false);
   return (
     <Pressable
+      {...webNoDragProps()}
       accessibilityRole="button"
       accessibilityLabel={label}
       hitSlop={3}
@@ -300,8 +346,9 @@ function ManualPinButton({
   const [hovered, setHovered] = useState(false);
   return (
     <Pressable
+      {...webNoDragProps()}
       accessibilityRole="button"
-      accessibilityLabel={`Unpin ${itemLabel} and restore tab order`}
+      accessibilityLabel={`Unpin ${itemLabel} and restore sort order`}
       hitSlop={4}
       onHoverIn={() => {
         setHovered(true);
@@ -511,9 +558,13 @@ interface ProjectHeaderBaseProps {
   workspaceCount: number;
   muted?: boolean;
   compact?: boolean;
+  isManualPinned?: boolean;
+  isDragging?: boolean;
+  dragHandleProps?: Record<string, unknown>;
   g: SidebarGeometry;
   p: SidebarPalette;
   onToggle(): void;
+  onUnpin?: () => void;
   onNewWorkspace?: () => void;
   onDelete?: () => void;
   deleteLabel?: string;
@@ -529,9 +580,13 @@ function ProjectHeaderBase({
   workspaceCount,
   muted = false,
   compact = false,
+  isManualPinned = false,
+  isDragging = false,
+  dragHandleProps,
   g,
   p,
   onToggle,
+  onUnpin,
   onNewWorkspace,
   onDelete,
   deleteLabel,
@@ -547,7 +602,11 @@ function ProjectHeaderBase({
   const webProps = webContextMenuProps(onContextMenu);
 
   return (
-    <View style={{ paddingHorizontal: 6 }} {...webProps}>
+    <View
+      style={{ paddingHorizontal: 6, opacity: isDragging ? 0.45 : 1 }}
+      {...webProps}
+      {...dragHandleProps}
+    >
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={`${collapsed ? "Expand" : "Collapse"} project ${title}`}
@@ -625,6 +684,17 @@ function ProjectHeaderBase({
             danger
           />
         ) : null}
+        {isManualPinned && onUnpin ? (
+          <ManualPinButton
+            itemLabel={title}
+            onUnpin={() => {
+              setHoveredChild(null);
+              onUnpin();
+            }}
+            onHoverChange={(h) => setChildHover("pin", h)}
+            p={p}
+          />
+        ) : null}
         {onNewWorkspace ? (
           <ActionIconButton
             icon="Plus"
@@ -648,9 +718,13 @@ export const ProjectHeaderRow = memo(function ProjectHeaderRow({
   workspaceCount,
   muted = false,
   compact = false,
+  isManualPinned = false,
+  isDragging = false,
+  dragHandleProps,
   g,
   p,
   onToggle,
+  onUnpin,
   onNewWorkspace,
   onDelete,
   onContextMenu,
@@ -662,9 +736,13 @@ export const ProjectHeaderRow = memo(function ProjectHeaderRow({
   workspaceCount: number;
   muted?: boolean;
   compact?: boolean;
+  isManualPinned?: boolean;
+  isDragging?: boolean;
+  dragHandleProps?: Record<string, unknown>;
   g: SidebarGeometry;
   p: SidebarPalette;
   onToggle(): void;
+  onUnpin?: () => void;
   onNewWorkspace?: () => void;
   onDelete?: (projectTitle: string) => void;
   onContextMenu?: (x: number, y: number, projectTitle: string, rootPath: string) => void;
@@ -686,9 +764,13 @@ export const ProjectHeaderRow = memo(function ProjectHeaderRow({
       workspaceCount={workspaceCount}
       muted={muted}
       compact={compact}
+      isManualPinned={isManualPinned}
+      isDragging={isDragging}
+      dragHandleProps={dragHandleProps}
       g={g}
       p={p}
       onToggle={onToggle}
+      onUnpin={onUnpin}
       onNewWorkspace={onNewWorkspace}
       onDelete={onDelete ? () => onDelete(project.displayName) : undefined}
       onContextMenu={
@@ -706,9 +788,13 @@ export const SectionHeaderRow = memo(function SectionHeaderRow({
   count,
   muted = false,
   compact = false,
+  isManualPinned = false,
+  isDragging = false,
+  dragHandleProps,
   g,
   p,
   onToggle,
+  onUnpin,
   onDelete,
   onContextMenu,
 }: {
@@ -719,9 +805,13 @@ export const SectionHeaderRow = memo(function SectionHeaderRow({
   count: number;
   muted?: boolean;
   compact?: boolean;
+  isManualPinned?: boolean;
+  isDragging?: boolean;
+  dragHandleProps?: Record<string, unknown>;
   g: SidebarGeometry;
   p: SidebarPalette;
   onToggle(): void;
+  onUnpin?: () => void;
   onDelete?: () => void;
   onContextMenu?: (x: number, y: number) => void;
 }) {
@@ -739,9 +829,13 @@ export const SectionHeaderRow = memo(function SectionHeaderRow({
       workspaceCount={count}
       muted={muted}
       compact={compact}
+      isManualPinned={isManualPinned}
+      isDragging={isDragging}
+      dragHandleProps={dragHandleProps}
       g={g}
       p={p}
       onToggle={onToggle}
+      onUnpin={onUnpin}
       onDelete={onDelete}
       onContextMenu={onContextMenu}
     />
@@ -798,10 +892,14 @@ export const WorkspaceGroupRow = memo(function WorkspaceGroupRow({
   showProjectTag = false,
   showBranchBadges,
   showDiffStats,
+  isManualOrderPinned = false,
+  isDragging = false,
+  dragHandleProps,
   compact,
   g,
   p,
   onPress,
+  onUnpinOrder,
   onTogglePin,
   onRename,
   onCopyPath,
@@ -818,10 +916,14 @@ export const WorkspaceGroupRow = memo(function WorkspaceGroupRow({
   showProjectTag?: boolean;
   showBranchBadges: boolean;
   showDiffStats: boolean;
+  isManualOrderPinned?: boolean;
+  isDragging?: boolean;
+  dragHandleProps?: Record<string, unknown>;
   compact: boolean;
   g: SidebarGeometry;
   p: SidebarPalette;
   onPress(): void;
+  onUnpinOrder?: () => void;
   onTogglePin(pinned: boolean): void;
   onRename(info: { title: string; name: string }): void;
   onCopyPath(directory: string): void;
@@ -879,7 +981,11 @@ export const WorkspaceGroupRow = memo(function WorkspaceGroupRow({
   const paddingLeft = g.railBaseX + depth * g.indentStep - 14;
 
   return (
-    <View style={{ position: "relative", paddingHorizontal: 6 }} {...webProps}>
+    <View
+      style={{ position: "relative", paddingHorizontal: 6, opacity: isDragging ? 0.45 : 1 }}
+      {...webProps}
+      {...dragHandleProps}
+    >
       <TreeGuides depth={depth} g={g} p={p} />
       {isActiveRow ? (
         <View
@@ -1054,6 +1160,17 @@ export const WorkspaceGroupRow = memo(function WorkspaceGroupRow({
             </View>
           ) : null}
           {collapsed || isEmpty ? <StatusDot urgency={urgency} p={p} /> : null}
+          {isManualOrderPinned && onUnpinOrder ? (
+            <ManualPinButton
+              itemLabel={title}
+              onUnpin={() => {
+                setHoveredChild(null);
+                onUnpinOrder();
+              }}
+              onHoverChange={(h) => setChildHover("pin-order", h)}
+              p={p}
+            />
+          ) : null}
           {onOpenNewMenu ? (
             <View ref={plusBtnRef} collapsable={false}>
               <ActionIconButton
@@ -1099,6 +1216,8 @@ export const SessionRow = memo(function SessionRow({
   depth,
   isActive,
   isManualPinned,
+  isDragging = false,
+  dragHandleProps,
   compact,
   g,
   p,
@@ -1114,6 +1233,8 @@ export const SessionRow = memo(function SessionRow({
   depth: number;
   isActive: boolean;
   isManualPinned: boolean;
+  isDragging?: boolean;
+  dragHandleProps?: Record<string, unknown>;
   compact: boolean;
   g: SidebarGeometry;
   p: SidebarPalette;
@@ -1169,7 +1290,11 @@ export const SessionRow = memo(function SessionRow({
   const showHoverBar = Platform.OS === "web" && !compact && hovered;
 
   return (
-    <View style={{ position: "relative", paddingHorizontal: 6 }} {...webProps}>
+    <View
+      style={{ position: "relative", paddingHorizontal: 6, opacity: isDragging ? 0.45 : 1 }}
+      {...webProps}
+      {...dragHandleProps}
+    >
       <TreeGuides depth={clampedDepth} g={g} p={p} />
       {isActive ? (
         <View
@@ -1292,6 +1417,8 @@ export const TerminalRow = memo(function TerminalRow({
   depth,
   isActive,
   isManualPinned,
+  isDragging = false,
+  dragHandleProps,
   compact,
   g,
   p,
@@ -1306,6 +1433,8 @@ export const TerminalRow = memo(function TerminalRow({
   depth: number;
   isActive: boolean;
   isManualPinned: boolean;
+  isDragging?: boolean;
+  dragHandleProps?: Record<string, unknown>;
   compact: boolean;
   g: SidebarGeometry;
   p: SidebarPalette;
@@ -1341,7 +1470,11 @@ export const TerminalRow = memo(function TerminalRow({
   const showHoverBar = Platform.OS === "web" && !compact && hovered;
 
   return (
-    <View style={{ position: "relative", paddingHorizontal: 6 }} {...webProps}>
+    <View
+      style={{ position: "relative", paddingHorizontal: 6, opacity: isDragging ? 0.45 : 1 }}
+      {...webProps}
+      {...dragHandleProps}
+    >
       <TreeGuides depth={depth} g={g} p={p} />
       {isActive ? (
         <View
@@ -1442,6 +1575,8 @@ export const DraftTabRow = memo(function DraftTabRow({
   depth,
   isActive,
   isManualPinned,
+  isDragging = false,
+  dragHandleProps,
   compact,
   g,
   p,
@@ -1454,6 +1589,8 @@ export const DraftTabRow = memo(function DraftTabRow({
   depth: number;
   isActive: boolean;
   isManualPinned: boolean;
+  isDragging?: boolean;
+  dragHandleProps?: Record<string, unknown>;
   compact: boolean;
   g: SidebarGeometry;
   p: SidebarPalette;
@@ -1478,7 +1615,11 @@ export const DraftTabRow = memo(function DraftTabRow({
   const showHoverBar = Platform.OS === "web" && !compact && hovered;
 
   return (
-    <View style={{ position: "relative", paddingHorizontal: 6 }} {...webProps}>
+    <View
+      style={{ position: "relative", paddingHorizontal: 6, opacity: isDragging ? 0.45 : 1 }}
+      {...webProps}
+      {...dragHandleProps}
+    >
       <TreeGuides depth={depth} g={g} p={p} />
       {isActive ? (
         <View

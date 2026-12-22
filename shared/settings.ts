@@ -75,6 +75,10 @@ export const sidebarlySettingsSchema = z.object({
   manualTabPins: z
     .record(z.string(), z.record(z.string(), manualTabPinSchema))
     .default({}),
+  manualWorkspacePins: z
+    .record(z.string(), z.record(z.string(), manualTabPinSchema))
+    .default({}),
+  manualProjectPins: z.record(z.string(), manualTabPinSchema).default({}),
   projectSort: sortModeField("temporal-desc"),
   workspaceSort: sortModeField("temporal-desc"),
   sessionSort: sortModeField("temporal-asc"),
@@ -96,7 +100,7 @@ export const DEFAULT_SIDEBARLY_SETTINGS: SidebarlySettings = sidebarlySettingsSc
 export const sidebarlySettings = defineSettings({
   id: "sidebar",
   scope: "device",
-  version: 7,
+  version: 8,
   schema: sidebarlySettingsSchema,
   migrate(raw) {
     if (!raw || typeof raw !== "object") return {};

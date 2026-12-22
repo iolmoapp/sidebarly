@@ -73,6 +73,7 @@ import {
   type QuickControlsAnchor,
 } from "./quick-popover";
 import {
+  applyManualDragMove,
   computeSyncedOrder,
   sortTabItemsByRule,
   tabItemKeyForAgent,
@@ -94,6 +95,7 @@ import {
   ArchivedSessionRow,
   ArchivedWorkspaceRow,
   DraftTabRow,
+  DropIndicator,
   ProjectHeaderRow,
   SectionHeaderRow,
   SessionRow,
@@ -105,7 +107,12 @@ import {
 } from "./tree-rows";
 import { useSidebarlyPrefs } from "./use-prefs";
 import { resolveWorkspaceNewTabMenu, useLivePillsNewTabMenu } from "./pills-sync";
-import { triggerWorkspaceNewTabShortcut } from "./web";
+import {
+  triggerWorkspaceNewTabShortcut,
+  webDragContainerProps,
+  webDragHandleProps,
+  type SidebarDragVisualState,
+} from "./web";
 import {
   clearPendingWorkspaceNewTabLaunch,
   hasPendingWorkspaceNewTabLaunch,
@@ -133,6 +140,7 @@ function cleanTerminalProfileArgs(args?: readonly string[]): string[] {
   });
 }
 const PINNED_SECTION_KEY = "__sidebarly_pinned__";
+const PROJECT_DRAG_SCOPE = "proj:root";
 const KEY_SEP = "\u0000";
 const EMPTY_TERM_ENTRIES: readonly TerminalEntry[] = [];
 const EMPTY_DRAFT_ENTRIES: readonly DraftTabEntry[] = [];
@@ -476,6 +484,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
   const [menu, setMenu] = useState<ContextMenuState | null>(null);
   const [renameDialog, setRenameDialog] = useState<RenameDialogState | null>(null);
   const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState | null>(null);
+  const [dragVisual, setDragVisual] = useState<SidebarDragVisualState | null>(null);
   const [expandedArchivedWs, setExpandedArchivedWs] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
@@ -1696,6 +1705,59 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     [update],
   );
 
+  const handleUpdateProjectWorkspacePins = useCallback(
+    (projKey: string, nextPins: Record<string, ManualTabPin>) => {
+      update((cur) => {
+        const nextMap = { ...cur.manualWorkspacePins };
+        if (Object.keys(nextPins).length === 0) {
+          delete nextMap[projKey];
+        } else {
+          nextMap[projKey] = nextPins;
+        }
+        return { ...cur, manualWorkspacePins: nextMap };
+      });
+    },
+    [update],
+  );
+
+  const unpinManualWorkspace = useCallback(
+    (projKey: string, wsKey: string) => {
+      update((cur) => {
+        const currentProjPins = cur.manualWorkspacePins[projKey];
+        if (!currentProjPins || !(wsKey in currentProjPins)) return cur;
+        const nextProjPins = { ...currentProjPins };
+        delete nextProjPins[wsKey];
+        const nextMap = { ...cur.manualWorkspacePins };
+        if (Object.keys(nextProjPins).length === 0) {
+          delete nextMap[projKey];
+        } else {
+          nextMap[projKey] = nextProjPins;
+        }
+        return { ...cur, manualWorkspacePins: nextMap };
+      });
+    },
+    [update],
+  );
+
+  const handleUpdateProjectPins = useCallback(
+    (nextPins: Record<string, ManualTabPin>) => {
+      update((cur) => ({ ...cur, manualProjectPins: nextPins }));
+    },
+    [update],
+  );
+
+  const unpinManualProject = useCallback(
+    (projectKey: string) => {
+      update((cur) => {
+        if (!(projectKey in cur.manualProjectPins)) return cur;
+        const nextPins = { ...cur.manualProjectPins };
+        delete nextPins[projectKey];
+        return { ...cur, manualProjectPins: nextPins };
+      });
+    },
+    [update],
+  );
+
   useWorkspaceTabSync({
     activeWorkspace: active.workspace,
     workspaceLayout,
@@ -1766,10 +1828,11 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     return map;
   }, [workspaceAgentIndex, allTerminalsByWs, allDraftsByWs]);
 
-  // Active workspaces per project: pinned first, then ordered strictly by active child tabs
-  // (most recent active tab for "recent", earliest active tab for "created"; empty workspaces fall behind).
-  const workspacesByProjectMap = useMemo(() => {
-    const map = new Map<string, readonly WorkspaceRef[]>();
+  // Active workspaces per project: pinned first, then ordered strictly by active child tabs,
+  // followed by any manual drag-order pins for that project.
+  const { ruleSortedWorkspacesByProjectMap, workspacesByProjectMap } = useMemo(() => {
+    const ruleMap = new Map<string, readonly WorkspaceRef[]>();
+    const syncedMap = new Map<string, readonly WorkspaceRef[]>();
     for (const group of workspaceGroups) {
       const nameIndex = new Map<string, number>();
       group.items.forEach((wsRef, idx) => nameIndex.set(wsRef.key, idx));
@@ -1827,14 +1890,54 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
         return (nameIndex.get(a.key) ?? 0) - (nameIndex.get(b.key) ?? 0);
       });
 
-      map.set(group.key, sorted);
+      ruleMap.set(group.key, sorted);
+      const projPins = settings.manualWorkspacePins[group.key];
+      if (!projPins || Object.keys(projPins).length === 0) {
+        syncedMap.set(group.key, sorted);
+      } else {
+        const byKey = new Map<string, WorkspaceRef>();
+        for (const ws of sorted) byKey.set(ws.key, ws);
+        const orderedKeys = computeSyncedOrder(
+          sorted.map((ws) => ws.key),
+          projPins,
+        );
+        syncedMap.set(
+          group.key,
+          orderedKeys.map((k) => byKey.get(k)!).filter(Boolean),
+        );
+      }
     }
-    return map;
-  }, [workspaceGroups, pinnedWorkspaceKeySet, settings.workspaceSort, workspaceActiveTimes]);
+    return { ruleSortedWorkspacesByProjectMap: ruleMap, workspacesByProjectMap: syncedMap };
+  }, [
+    workspaceGroups,
+    pinnedWorkspaceKeySet,
+    settings.workspaceSort,
+    settings.manualWorkspacePins,
+    workspaceActiveTimes,
+  ]);
+
+  const { ruleSortedPinnedWorkspaceKeys, orderedPinnedWorkspaces } = useMemo(() => {
+    const ruleKeys = pinnedWorkspaces.map((ws) => ws.key);
+    const sectionPins = settings.manualWorkspacePins[PINNED_SECTION_KEY];
+    if (!sectionPins || Object.keys(sectionPins).length === 0) {
+      return {
+        ruleSortedPinnedWorkspaceKeys: ruleKeys,
+        orderedPinnedWorkspaces: pinnedWorkspaces,
+      };
+    }
+    const byKey = new Map<string, WorkspaceRef>();
+    for (const ws of pinnedWorkspaces) byKey.set(ws.key, ws);
+    const orderedKeys = computeSyncedOrder(ruleKeys, sectionPins);
+    return {
+      ruleSortedPinnedWorkspaceKeys: ruleKeys,
+      orderedPinnedWorkspaces: orderedKeys.map((k) => byKey.get(k)!).filter(Boolean),
+    };
+  }, [pinnedWorkspaces, settings.manualWorkspacePins]);
 
   // Order active projects using `projectSort` ("recent" | "name" | "created")
-  // driven strictly by active tabs (sessions & terminals) within their active workspaces.
-  const orderedProjects = useMemo(() => {
+  // driven strictly by active tabs (sessions, drafts & terminals) within their active workspaces,
+  // then apply any manual drag-order pins.
+  const { ruleSortedProjectKeys, orderedProjects } = useMemo(() => {
     const hiddenSet = new Set(settings.hiddenProjects);
     const visible: {
       key: string;
@@ -1943,13 +2046,24 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
       });
     }
 
-    return visible;
+    const ruleKeys = visible.map((pItem) => pItem.key);
+    const projectPins = settings.manualProjectPins;
+    if (!projectPins || Object.keys(projectPins).length === 0) {
+      return { ruleSortedProjectKeys: ruleKeys, orderedProjects: visible };
+    }
+    const byKey = new Map(visible.map((pItem) => [pItem.key, pItem]));
+    const syncedKeys = computeSyncedOrder(ruleKeys, projectPins);
+    return {
+      ruleSortedProjectKeys: ruleKeys,
+      orderedProjects: syncedKeys.map((k) => byKey.get(k)!).filter(Boolean),
+    };
   }, [
     allProjectRefs,
     workspacesByProjectMap,
     workspaceActiveTimes,
     settings.hiddenProjects,
     settings.projectSort,
+    settings.manualProjectPins,
   ]);
 
   // Build Archived tree using the EXACT same 3-level hierarchy & ordering rules!
@@ -2712,7 +2826,25 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
             changed = true;
           }
         }
-        return changed ? { ...cur, manualTabPins: nextPins } : cur;
+        const nextWsPins = { ...cur.manualWorkspacePins };
+        for (const [projKey, projMap] of Object.entries(nextWsPins)) {
+          let projChanged = false;
+          const copy = { ...projMap };
+          for (const k of wsKeys) {
+            if (k in copy) {
+              delete copy[k];
+              projChanged = true;
+            }
+          }
+          if (projChanged) {
+            changed = true;
+            if (Object.keys(copy).length === 0) delete nextWsPins[projKey];
+            else nextWsPins[projKey] = copy;
+          }
+        }
+        return changed
+          ? { ...cur, manualTabPins: nextPins, manualWorkspacePins: nextWsPins }
+          : cur;
       });
     },
     [update],
@@ -2890,6 +3022,20 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
               })),
             });
             clearDeletedWorkspacePins(wsRefs.map((ref) => ref.key));
+            update((cur) => {
+              const hasProjPin = projectKey in cur.manualProjectPins;
+              const hasWsScope = projectKey in cur.manualWorkspacePins;
+              if (!hasProjPin && !hasWsScope) return cur;
+              const nextProjPins = { ...cur.manualProjectPins };
+              delete nextProjPins[projectKey];
+              const nextWsPins = { ...cur.manualWorkspacePins };
+              delete nextWsPins[projectKey];
+              return {
+                ...cur,
+                manualProjectPins: nextProjPins,
+                manualWorkspacePins: nextWsPins,
+              };
+            });
             invalidateArchived();
             toast.show(`Deleted project ${title}`);
           } catch (err) {
@@ -2898,7 +3044,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
         },
       });
     },
-    [archivedHostId, deleteProject, clearDeletedWorkspacePins, invalidateArchived, toast],
+    [archivedHostId, deleteProject, clearDeletedWorkspacePins, update, invalidateArchived, toast],
   );
 
   const promptDeleteArchivedProject = useCallback(
@@ -2959,6 +3105,15 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
           onPress: () => navigation.openProject(projectRef),
         });
       }
+      if (Boolean(settings.manualProjectPins[projectKey])) {
+        items.push({
+          id: "unpin-project-order",
+          label: "Unpin (restore project order)",
+          icon: "PinOff",
+          separatorBefore: items.length > 0,
+          onPress: () => unpinManualProject(projectKey),
+        });
+      }
       if (wsRefs.length > 0) {
         const wsKeys = wsRefs.map((r) => r.key);
         const allWsCollapsed = wsKeys.every((k) => collapsedWorkspacesSet.has(k));
@@ -2995,11 +3150,17 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
           icon: "EyeOff",
           separatorBefore: true,
           onPress: () => {
-            update((cur) =>
-              cur.hiddenProjects.includes(projectKey)
-                ? cur
-                : { ...cur, hiddenProjects: [...cur.hiddenProjects, projectKey] },
-            );
+            update((cur) => {
+              const nextHidden = cur.hiddenProjects.includes(projectKey)
+                ? cur.hiddenProjects
+                : [...cur.hiddenProjects, projectKey];
+              if (nextHidden === cur.hiddenProjects && !(projectKey in cur.manualProjectPins)) {
+                return cur;
+              }
+              const nextProjPins = { ...cur.manualProjectPins };
+              delete nextProjPins[projectKey];
+              return { ...cur, hiddenProjects: nextHidden, manualProjectPins: nextProjPins };
+            });
             toast.show(`Hid ${title} (restore in Sidebarly settings)`);
           },
         },
@@ -3015,6 +3176,8 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     },
     [
       navigation,
+      settings.manualProjectPins,
+      unpinManualProject,
       collapsedWorkspacesSet,
       update,
       copyWithToast,
@@ -3029,6 +3192,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
       y: number,
       wsRef: WorkspaceRef,
       info: { title: string; name: string; directory: string; pinned: boolean },
+      orderPin?: { readonly projKey: string; readonly pinned: boolean },
     ) => {
       const items: ContextMenuItem[] = [
         {
@@ -3037,6 +3201,16 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
           icon: info.pinned ? "PinOff" : "Pin",
           onPress: () => togglePinWorkspace(wsRef, info.pinned),
         },
+        ...(orderPin?.pinned
+          ? [
+              {
+                id: "unpin-workspace-order",
+                label: "Unpin (restore workspace order)",
+                icon: "PinOff",
+                onPress: () => unpinManualWorkspace(orderPin.projKey, wsRef.key),
+              },
+            ]
+          : []),
         {
           id: "rename-workspace",
           label: "Rename workspace…",
@@ -3068,6 +3242,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     },
     [
       togglePinWorkspace,
+      unpinManualWorkspace,
       promptRenameActiveWorkspace,
       copyWithToast,
       promptArchiveWorkspace,
@@ -3369,10 +3544,16 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     ],
   );
 
-  // Reusable renderer for one Active Workspace + its unified synced Tabs (Sessions & Terminals).
+  // Reusable renderer for one Active Workspace + its unified synced Tabs (Sessions, Drafts & Terminals).
   const renderWorkspaceBlock = (
     wsRef: WorkspaceRef,
-    options: { keyPrefix: string; showProjectTag?: boolean },
+    options: {
+      keyPrefix: string;
+      showProjectTag?: boolean;
+      wsOrderScopeKey: string;
+      wsCurrentOrderKeys: readonly string[];
+      wsRuleSortedKeys: readonly string[];
+    },
   ) => {
     const model = computeWorkspaceTabModel(wsRef.key);
     const hasChildren = model.rows.length > 0;
@@ -3389,8 +3570,136 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
       );
     const isWorkspaceRowActive = isThisWorkspaceActive && (isCollapsed || !hasActiveChild);
 
+    const wsDragScope = `ws:${options.keyPrefix}`;
+    const wsPinsForScope = settings.manualWorkspacePins[options.wsOrderScopeKey] ?? EMPTY_WS_PINS;
+    const isWsOrderPinned = Boolean(wsPinsForScope[wsRef.key]);
+    const canDragWorkspace = !isFiltering && !layout.compact && options.wsCurrentOrderKeys.length > 1;
+    const isWsDragging = dragVisual?.scope === wsDragScope && dragVisual.dragKey === wsRef.key;
+    const showWsDropBefore =
+      dragVisual?.scope === wsDragScope &&
+      dragVisual.overKey === wsRef.key &&
+      dragVisual.position === "before";
+    const showWsDropAfter =
+      dragVisual?.scope === wsDragScope &&
+      dragVisual.overKey === wsRef.key &&
+      dragVisual.position === "after";
+    const wsDragHandle = webDragHandleProps({
+      enabled: canDragWorkspace,
+      scope: wsDragScope,
+      itemKey: wsRef.key,
+      onVisualChange: setDragVisual,
+      onCommitDrop: (dragKey, targetIndex) => {
+        const nextPins = applyManualDragMove({
+          currentOrder: options.wsCurrentOrderKeys,
+          movedKey: dragKey,
+          targetIndex,
+          ruleSortedKeys: options.wsRuleSortedKeys,
+          existingPins: wsPinsForScope,
+        });
+        if (nextPins !== null) {
+          handleUpdateProjectWorkspacePins(options.wsOrderScopeKey, nextPins);
+        }
+      },
+    });
+
+    // Group each top-level tab (depth === 2) together with any nested sub-agent children (depth >= 3)
+    // so dragging a parent session moves its nested sub-agents cleanly as one unit.
+    const tabBlocks: { head: UnifiedRow; children: UnifiedRow[] }[] = [];
+    for (const row of model.rows) {
+      if (row.depth === 2 || tabBlocks.length === 0) {
+        tabBlocks.push({ head: row, children: [] });
+      } else {
+        tabBlocks[tabBlocks.length - 1]!.children.push(row);
+      }
+    }
+
+    const tabDragScope = `tab:${options.keyPrefix}:${wsRef.key}`;
+    const canDragTabs = !isFiltering && !layout.compact && tabBlocks.length > 1;
+
+    const renderTabRow = (
+      row: UnifiedRow,
+      isDraggingRow: boolean,
+      dragHandle?: Record<string, unknown>,
+    ) => {
+      const isManualPinned = Boolean(model.pins[row.itemKey]);
+      if (row.kind === "session") {
+        return (
+          <SessionRow
+            key={`${options.keyPrefix}:s:${row.ref.key}`}
+            agentRef={row.ref}
+            depth={row.depth}
+            isActive={activeAgentKey === row.ref.key}
+            isManualPinned={row.canManualPin && isManualPinned}
+            isDragging={isDraggingRow}
+            dragHandleProps={dragHandle}
+            compact={layout.compact}
+            g={g}
+            p={p}
+            onPress={() => navigation.openAgent(row.ref)}
+            onUnpin={() => unpinManualTab(wsRef.key, row.itemKey)}
+            onRename={(title) => promptRenameSession(row.ref.hostId, row.ref.id, title)}
+            onCopyId={(id) => copyWithToast(id, "agent ID")}
+            onArchive={(info) => promptArchiveSession(wsRef.key, row.ref, info)}
+            onDelete={(info) => promptDeleteActiveSession(wsRef.key, row.ref, info)}
+            onContextMenu={(x, y, info) =>
+              openSessionContextMenu(x, y, wsRef.key, row.ref, info)
+            }
+          />
+        );
+      }
+      if (row.kind === "draft") {
+        return (
+          <DraftTabRow
+            key={`${options.keyPrefix}:d:${row.draft.tabId}`}
+            title={row.draft.title}
+            depth={row.depth}
+            isActive={isThisWorkspaceActive && activeDraftTabId === row.draft.tabId}
+            isManualPinned={isManualPinned}
+            isDragging={isDraggingRow}
+            dragHandleProps={dragHandle}
+            compact={layout.compact}
+            g={g}
+            p={p}
+            onPress={() => focusDraftTab(wsRef, row.draft.tabId)}
+            onUnpin={() => unpinManualTab(wsRef.key, row.itemKey)}
+            onClose={() => closeDraftTab(wsRef.key, wsRef, row.draft.tabId)}
+            onContextMenu={(x, y, info) =>
+              openDraftContextMenu(x, y, wsRef.key, wsRef, row.draft.tabId, info)
+            }
+          />
+        );
+      }
+      return (
+        <TerminalRow
+          key={`${options.keyPrefix}:t:${row.ref.key}`}
+          terminalRef={row.ref}
+          depth={row.depth}
+          isActive={isThisWorkspaceActive && activeTerminalId === row.ref.id}
+          isManualPinned={isManualPinned}
+          isDragging={isDraggingRow}
+          dragHandleProps={dragHandle}
+          compact={layout.compact}
+          g={g}
+          p={p}
+          onPress={() => navigation.openTerminal(row.ref)}
+          onUnpin={() => unpinManualTab(wsRef.key, row.itemKey)}
+          onRename={(title) => promptRenameTerminal(row.ref.hostId, row.ref.id, title)}
+          onCopyId={(id) => copyWithToast(id, "terminal ID")}
+          onClose={() => void killTerminal(wsRef.key, row.ref)}
+          onContextMenu={(x, y, info) =>
+            openTerminalContextMenu(x, y, wsRef.key, row.ref, info)
+          }
+        />
+      );
+    };
+
     return (
-      <View key={`${options.keyPrefix}:${wsRef.key}`} style={{ gap: g.rowGap }}>
+      <View
+        key={`${options.keyPrefix}:${wsRef.key}`}
+        style={{ gap: g.rowGap }}
+        {...(canDragWorkspace ? webDragContainerProps(wsDragScope, wsRef.key) : {})}
+      >
+        {showWsDropBefore ? <DropIndicator depth={1} g={g} p={p} /> : null}
         <WorkspaceGroupRow
           workspaceRef={wsRef}
           depth={1}
@@ -3400,6 +3709,9 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
           showProjectTag={options.showProjectTag}
           showBranchBadges={settings.showBranchBadges}
           showDiffStats={settings.showDiffStats}
+          isManualOrderPinned={isWsOrderPinned}
+          isDragging={isWsDragging}
+          dragHandleProps={wsDragHandle}
           compact={layout.compact}
           g={g}
           p={p}
@@ -3410,88 +3722,69 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
               toggleWorkspace(wsRef.key);
             }
           }}
+          onUnpinOrder={() => unpinManualWorkspace(options.wsOrderScopeKey, wsRef.key)}
           onTogglePin={(pinned) => togglePinWorkspace(wsRef, pinned)}
           onRename={(info) => promptRenameActiveWorkspace(wsRef, info)}
           onCopyPath={(directory) => copyWithToast(directory, "path")}
           onArchive={(title) => promptArchiveWorkspace(wsRef, title)}
           onDelete={(title) => promptDeleteActiveWorkspace(wsRef, title)}
           onOpenNewMenu={(anchor, info) => openWorkspaceNewTabMenu(wsRef, anchor, info)}
-          onContextMenu={(x, y, info) => openWorkspaceContextMenu(x, y, wsRef, info)}
+          onContextMenu={(x, y, info) =>
+            openWorkspaceContextMenu(x, y, wsRef, info, {
+              projKey: options.wsOrderScopeKey,
+              pinned: isWsOrderPinned,
+            })
+          }
         />
         {!isCollapsed && hasChildren ? (
           <View style={{ gap: g.rowGap }}>
-            {model.rows.map((row) => {
-              const isManualPinned = Boolean(model.pins[row.itemKey]);
-              if (row.kind === "session") {
-                return (
-                  <SessionRow
-                    key={`${options.keyPrefix}:s:${row.ref.key}`}
-                    agentRef={row.ref}
-                    depth={row.depth}
-                    isActive={activeAgentKey === row.ref.key}
-                    isManualPinned={row.canManualPin && isManualPinned}
-                    compact={layout.compact}
-                    g={g}
-                    p={p}
-                    onPress={() => navigation.openAgent(row.ref)}
-                    onUnpin={() => unpinManualTab(wsRef.key, row.itemKey)}
-                    onRename={(title) =>
-                      promptRenameSession(row.ref.hostId, row.ref.id, title)
-                    }
-                    onCopyId={(id) => copyWithToast(id, "agent ID")}
-                    onArchive={(info) => promptArchiveSession(wsRef.key, row.ref, info)}
-                    onDelete={(info) => promptDeleteActiveSession(wsRef.key, row.ref, info)}
-                    onContextMenu={(x, y, info) =>
-                      openSessionContextMenu(x, y, wsRef.key, row.ref, info)
-                    }
-                  />
-                );
-              }
-              if (row.kind === "draft") {
-                return (
-                  <DraftTabRow
-                    key={`${options.keyPrefix}:d:${row.draft.tabId}`}
-                    title={row.draft.title}
-                    depth={row.depth}
-                    isActive={isThisWorkspaceActive && activeDraftTabId === row.draft.tabId}
-                    isManualPinned={isManualPinned}
-                    compact={layout.compact}
-                    g={g}
-                    p={p}
-                    onPress={() => focusDraftTab(wsRef, row.draft.tabId)}
-                    onUnpin={() => unpinManualTab(wsRef.key, row.itemKey)}
-                    onClose={() => closeDraftTab(wsRef.key, wsRef, row.draft.tabId)}
-                    onContextMenu={(x, y, info) =>
-                      openDraftContextMenu(x, y, wsRef.key, wsRef, row.draft.tabId, info)
-                    }
-                  />
-                );
-              }
+            {tabBlocks.map((block) => {
+              const itemKey = block.head.itemKey;
+              const isTabDragging =
+                dragVisual?.scope === tabDragScope && dragVisual.dragKey === itemKey;
+              const showTabDropBefore =
+                dragVisual?.scope === tabDragScope &&
+                dragVisual.overKey === itemKey &&
+                dragVisual.position === "before";
+              const showTabDropAfter =
+                dragVisual?.scope === tabDragScope &&
+                dragVisual.overKey === itemKey &&
+                dragVisual.position === "after";
+              const tabDragHandle = webDragHandleProps({
+                enabled: canDragTabs,
+                scope: tabDragScope,
+                itemKey,
+                onVisualChange: setDragVisual,
+                onCommitDrop: (dragKey, targetIndex) => {
+                  const nextPins = applyManualDragMove({
+                    currentOrder: model.syncedKeys,
+                    movedKey: dragKey,
+                    targetIndex,
+                    ruleSortedKeys: model.ruleSortedKeys,
+                    existingPins: model.pins,
+                  });
+                  if (nextPins !== null) {
+                    handleUpdateWorkspacePins(wsRef.key, nextPins);
+                  }
+                },
+              });
+
               return (
-                <TerminalRow
-                  key={`${options.keyPrefix}:t:${row.ref.key}`}
-                  terminalRef={row.ref}
-                  depth={row.depth}
-                  isActive={isThisWorkspaceActive && activeTerminalId === row.ref.id}
-                  isManualPinned={isManualPinned}
-                  compact={layout.compact}
-                  g={g}
-                  p={p}
-                  onPress={() => navigation.openTerminal(row.ref)}
-                  onUnpin={() => unpinManualTab(wsRef.key, row.itemKey)}
-                  onRename={(title) =>
-                    promptRenameTerminal(row.ref.hostId, row.ref.id, title)
-                  }
-                  onCopyId={(id) => copyWithToast(id, "terminal ID")}
-                  onClose={() => void killTerminal(wsRef.key, row.ref)}
-                  onContextMenu={(x, y, info) =>
-                    openTerminalContextMenu(x, y, wsRef.key, row.ref, info)
-                  }
-                />
+                <View
+                  key={`${options.keyPrefix}:blk:${itemKey}`}
+                  style={{ gap: g.rowGap }}
+                  {...(canDragTabs ? webDragContainerProps(tabDragScope, itemKey) : {})}
+                >
+                  {showTabDropBefore ? <DropIndicator depth={2} g={g} p={p} /> : null}
+                  {renderTabRow(block.head, isTabDragging, tabDragHandle)}
+                  {block.children.map((child) => renderTabRow(child, isTabDragging))}
+                  {showTabDropAfter ? <DropIndicator depth={2} g={g} p={p} /> : null}
+                </View>
               );
             })}
           </View>
         ) : null}
+        {showWsDropAfter ? <DropIndicator depth={1} g={g} p={p} /> : null}
       </View>
     );
   };
@@ -3774,17 +4067,20 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
               icon="Pin"
               collapsed={pinnedCollapsed}
               collapsedUrgency="none"
-              count={pinnedWorkspaces.length}
+              count={orderedPinnedWorkspaces.length}
               g={g}
               p={p}
               onToggle={() => toggleProject(PINNED_SECTION_KEY)}
             />
             {!pinnedCollapsed ? (
               <View style={{ gap: g.rowGap, paddingTop: Math.max(0, g.projectGap - g.rowGap) }}>
-                {pinnedWorkspaces.map((wsRef) =>
+                {orderedPinnedWorkspaces.map((wsRef) =>
                   renderWorkspaceBlock(wsRef, {
                     keyPrefix: "pin",
                     showProjectTag: true,
+                    wsOrderScopeKey: PINNED_SECTION_KEY,
+                    wsCurrentOrderKeys: orderedPinnedWorkspaces.map((w) => w.key),
+                    wsRuleSortedKeys: ruleSortedPinnedWorkspaceKeys,
                   }),
                 )}
               </View>
@@ -3797,9 +4093,48 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
           const hostLabel =
             multiHost && proj.ref ? (hostLabelById.get(proj.ref.hostId) ?? null) : null;
           const urgency = projectUrgencyMap.get(proj.key) ?? "none";
+          const isProjPinned = Boolean(settings.manualProjectPins[proj.key]);
+          const canDragProjects = !isFiltering && !layout.compact && visibleProjects.length > 1;
+          const isProjDragging =
+            dragVisual?.scope === PROJECT_DRAG_SCOPE && dragVisual.dragKey === proj.key;
+          const showProjDropBefore =
+            dragVisual?.scope === PROJECT_DRAG_SCOPE &&
+            dragVisual.overKey === proj.key &&
+            dragVisual.position === "before";
+          const showProjDropAfter =
+            dragVisual?.scope === PROJECT_DRAG_SCOPE &&
+            dragVisual.overKey === proj.key &&
+            dragVisual.position === "after";
+          const projDragHandle = webDragHandleProps({
+            enabled: canDragProjects,
+            scope: PROJECT_DRAG_SCOPE,
+            itemKey: proj.key,
+            onVisualChange: setDragVisual,
+            onCommitDrop: (dragKey, targetIndex) => {
+              const nextPins = applyManualDragMove({
+                currentOrder: orderedProjects.map((item) => item.key),
+                movedKey: dragKey,
+                targetIndex,
+                ruleSortedKeys: ruleSortedProjectKeys,
+                existingPins: settings.manualProjectPins,
+              });
+              if (nextPins !== null) {
+                handleUpdateProjectPins(nextPins);
+              }
+            },
+          });
+          const projWsRuleKeys = (
+            ruleSortedWorkspacesByProjectMap.get(proj.key) ?? proj.workspaces
+          ).map((w) => w.key);
+          const projWsCurrentKeys = proj.workspaces.map((w) => w.key);
 
           return (
-            <View key={proj.key} style={{ gap: g.rowGap }}>
+            <View
+              key={proj.key}
+              style={{ gap: g.rowGap }}
+              {...(canDragProjects ? webDragContainerProps(PROJECT_DRAG_SCOPE, proj.key) : {})}
+            >
+              {showProjDropBefore ? <DropIndicator depth={0} g={g} p={p} /> : null}
               {proj.ref ? (
                 <ProjectHeaderRow
                   projectRef={proj.ref}
@@ -3807,10 +4142,14 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
                   collapsed={isCollapsed}
                   collapsedUrgency={urgency}
                   workspaceCount={proj.workspaces.length}
+                  isManualPinned={isProjPinned}
+                  isDragging={isProjDragging}
+                  dragHandleProps={projDragHandle}
                   compact={layout.compact}
                   g={g}
                   p={p}
                   onToggle={() => toggleProject(proj.key)}
+                  onUnpin={() => unpinManualProject(proj.key)}
                   onNewWorkspace={() => navigation.openProject(proj.ref!)}
                   onDelete={(title) =>
                     promptDeleteActiveProject(proj.key, proj.ref, title, proj.workspaces)
@@ -3834,10 +4173,14 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
                   collapsed={isCollapsed}
                   collapsedUrgency={urgency}
                   count={proj.workspaces.length}
+                  isManualPinned={isProjPinned}
+                  isDragging={isProjDragging}
+                  dragHandleProps={projDragHandle}
                   compact={layout.compact}
                   g={g}
                   p={p}
                   onToggle={() => toggleProject(proj.key)}
+                  onUnpin={() => unpinManualProject(proj.key)}
                   onDelete={() =>
                     promptDeleteActiveProject(proj.key, null, "Other", proj.workspaces)
                   }
@@ -3850,10 +4193,16 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
               {!isCollapsed && proj.workspaces.length > 0 ? (
                 <View style={{ gap: g.rowGap, paddingTop: Math.max(0, g.projectGap - g.rowGap) }}>
                   {proj.workspaces.map((wsRef) =>
-                    renderWorkspaceBlock(wsRef, { keyPrefix: proj.key }),
+                    renderWorkspaceBlock(wsRef, {
+                      keyPrefix: proj.key,
+                      wsOrderScopeKey: proj.key,
+                      wsCurrentOrderKeys: projWsCurrentKeys,
+                      wsRuleSortedKeys: projWsRuleKeys,
+                    }),
                   )}
                 </View>
               ) : null}
+              {showProjDropAfter ? <DropIndicator depth={0} g={g} p={p} /> : null}
             </View>
           );
         })}
