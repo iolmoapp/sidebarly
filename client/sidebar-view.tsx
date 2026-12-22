@@ -76,6 +76,7 @@ import {
   computeSyncedOrder,
   sortTabItemsByRule,
   tabItemKeyForAgent,
+  tabItemKeyForDraft,
   tabItemKeyForTerminal,
   useWorkspaceTabSync,
   type SortableTabMeta,
@@ -92,6 +93,7 @@ import {
   ArchivedProjectHeaderRow,
   ArchivedSessionRow,
   ArchivedWorkspaceRow,
+  DraftTabRow,
   ProjectHeaderRow,
   SectionHeaderRow,
   SessionRow,
@@ -110,7 +112,12 @@ import {
   queueWorkspaceNewTabLaunch,
   tryLaunchWorkspaceNewTab,
 } from "./workspace-launcher";
-import { useFocusedTab, useSidebarlyHost } from "./workspace-layout";
+import {
+  useFocusedTab,
+  useSidebarlyHost,
+  useWorkspaceDraftTabs,
+  type DraftTabEntry,
+} from "./workspace-layout";
 
 const UNGROUPED_PROJECT_KEY = "__sidebarly_ungrouped__";
 const PROMPT_SENTINEL = "{{{prompt}}}";
@@ -128,6 +135,7 @@ function cleanTerminalProfileArgs(args?: readonly string[]): string[] {
 const PINNED_SECTION_KEY = "__sidebarly_pinned__";
 const KEY_SEP = "\u0000";
 const EMPTY_TERM_ENTRIES: readonly TerminalEntry[] = [];
+const EMPTY_DRAFT_ENTRIES: readonly DraftTabEntry[] = [];
 const EMPTY_WS_PINS: WorkspaceManualTabPins = {};
 const ARCHIVED_WS_PAGE_SIZE = 25;
 const CONTENT_SEARCH_DEBOUNCE_MS = 200;
@@ -154,6 +162,12 @@ type UnifiedRow =
       readonly kind: "terminal";
       readonly itemKey: string;
       readonly ref: TerminalRef;
+      readonly depth: 2;
+    }
+  | {
+      readonly kind: "draft";
+      readonly itemKey: string;
+      readonly draft: DraftTabEntry;
       readonly depth: 2;
     };
 
@@ -605,17 +619,23 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     isSearching &&
     (debouncedQuery !== trimmedQuery || contentSearchQuery.isFetching);
 
-  // Track active tab in the focused workspace to highlight terminals accurately.
-  const focusedTab = useFocusedTab(active.workspace);
+  // Track active tab in the focused workspace to highlight terminals and draft tabs accurately.
+  const ownHostId =
+    archivedQuery.data?.hostId ?? (onlineHostIds.length === 1 ? (onlineHostIds[0] ?? null) : null);
+  const focusedTab = useFocusedTab(active.workspace, ownHostId);
   const activeWorkspaceKey = active.workspace?.key ?? null;
   const activeTerminalId =
     focusedTab?.panelId === "paseo/terminal" ? focusedTab.terminalId : null;
+  const activeDraftTabId =
+    focusedTab?.panelId === "paseo/draft" ? focusedTab.tabId : null;
   const activeNonSessionTab =
     focusedTab !== null &&
     focusedTab.panelId !== "paseo/agent" &&
     focusedTab.panelId !== "paseo/terminal";
   const activeAgentKey =
-    activeTerminalId !== null || activeNonSessionTab ? null : (active.agent?.key ?? null);
+    activeTerminalId !== null || activeDraftTabId !== null || activeNonSessionTab
+      ? null
+      : (active.agent?.key ?? null);
 
   // Open a new draft Agent or Browser tab in a workspace across Desktop, Web, iOS, and Android.
   // Primary path invokes Paseo's native workspace launcher observed via react/jsx-runtime;
@@ -986,6 +1006,61 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     () => new Set(pinnedWorkspaces.map((ws) => ws.key)),
     [pinnedWorkspaces],
   );
+
+  const draftTrackedWorkspaces = useMemo(() => {
+    const refs: WorkspaceRef[] = [];
+    const seen = new Set<string>();
+    for (const wsRef of activeWorkspaceRefByKey.values()) {
+      if (ownHostId && wsRef.hostId !== ownHostId) continue;
+      seen.add(wsRef.key);
+      refs.push(wsRef);
+    }
+    if (
+      active.workspace &&
+      !seen.has(active.workspace.key) &&
+      (!ownHostId || active.workspace.hostId === ownHostId)
+    ) {
+      refs.push(active.workspace);
+    }
+    return refs;
+  }, [activeWorkspaceRefByKey, active.workspace, ownHostId]);
+
+  const allDraftsByWs = useWorkspaceDraftTabs(draftTrackedWorkspaces);
+
+  // Clean up manual pins for ephemeral draft tabs that closed or became real agents.
+  const prevDraftTabIdsByWsRef = useRef(new Map<string, Set<string>>());
+  useEffect(() => {
+    const prev = prevDraftTabIdsByWsRef.current;
+    const next = new Map<string, Set<string>>();
+    for (const [wsKey, entries] of allDraftsByWs) {
+      next.set(wsKey, new Set(entries.map((e) => e.tabId)));
+    }
+    const removed: { wsKey: string; itemKey: string }[] = [];
+    for (const [wsKey, prevIds] of prev) {
+      const nextIds = next.get(wsKey);
+      for (const tabId of prevIds) {
+        if (!nextIds || !nextIds.has(tabId)) {
+          removed.push({ wsKey, itemKey: tabItemKeyForDraft(tabId) });
+        }
+      }
+    }
+    prevDraftTabIdsByWsRef.current = next;
+    if (removed.length === 0) return;
+    update((cur) => {
+      let changed = false;
+      const nextMap = { ...cur.manualTabPins };
+      for (const { wsKey, itemKey } of removed) {
+        const wsPins = nextMap[wsKey];
+        if (!wsPins || !(itemKey in wsPins)) continue;
+        changed = true;
+        const copy = { ...wsPins };
+        delete copy[itemKey];
+        if (Object.keys(copy).length === 0) delete nextMap[wsKey];
+        else nextMap[wsKey] = copy;
+      }
+      return changed ? { ...cur, manualTabPins: nextMap } : cur;
+    });
+  }, [allDraftsByWs, update]);
 
   // Protect active workspaces that currently hold open non-agent/non-terminal tabs (Browser, Preview, plugins)
   // or an unsaved draft composer tab inside a main pane (ignoring Paseo's built-in Explorer pane tabs).
@@ -1426,16 +1501,18 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     projectKeyByWorkspaceKey,
   ]);
 
-  // Compute unified top-level Tabs (sessions + terminals) rule order & synced order for any workspace.
+  // Compute unified top-level Tabs (sessions, terminals, and draft agents) rule order & synced order for any workspace.
   const computeWorkspaceTabModel = useCallback(
     (wsKey: string) => {
       const wsAgents = workspaceAgentIndex.get(wsKey);
       const termEntries = allTerminalsByWs.get(wsKey) ?? EMPTY_TERM_ENTRIES;
+      const draftEntries = allDraftsByWs.get(wsKey) ?? EMPTY_DRAFT_ENTRIES;
       const wsPins = settings.manualTabPins[wsKey] ?? EMPTY_WS_PINS;
 
       type TopItem =
         | (SortableTabMeta & { readonly kind: "session"; readonly agent: AgentMetaEntry })
-        | (SortableTabMeta & { readonly kind: "terminal"; readonly term: TerminalEntry });
+        | (SortableTabMeta & { readonly kind: "terminal"; readonly term: TerminalEntry })
+        | (SortableTabMeta & { readonly kind: "draft"; readonly draft: DraftTabEntry });
 
       const topItems: TopItem[] = [];
       if (wsAgents) {
@@ -1462,6 +1539,16 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
           lastActivityAt: term.createdAt,
           sortTitle: term.sortTitle,
           term,
+        });
+      }
+      for (const draft of draftEntries) {
+        topItems.push({
+          kind: "draft",
+          itemKey: tabItemKeyForDraft(draft.tabId),
+          createdAt: draft.createdAt,
+          lastActivityAt: draft.createdAt,
+          sortTitle: draft.sortTitle,
+          draft,
         });
       }
 
@@ -1516,6 +1603,13 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
         if (!item) continue;
         if (item.kind === "session") {
           pushAgentWithChildren(item.agent, 2);
+        } else if (item.kind === "draft") {
+          const allowDraftsByFilter =
+            filterType !== "terminals" && filterProviders.size === 0;
+          if (!allowDraftsByFilter) continue;
+          if (!isSearching || matchesAllWords(item.draft.title, queryWords)) {
+            rows.push({ kind: "draft", itemKey: item.itemKey, draft: item.draft, depth: 2 });
+          }
         } else {
           const allowTerminalsByFilter =
             filterType !== "sessions" &&
@@ -1533,7 +1627,8 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
         }
       }
 
-      const fullTotal = (wsAgents ? wsAgents.allAgentKeys.size : 0) + termEntries.length;
+      const fullTotal =
+        (wsAgents ? wsAgents.allAgentKeys.size : 0) + termEntries.length + draftEntries.length;
 
       return {
         ruleSortedKeys,
@@ -1546,11 +1641,13 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     [
       workspaceAgentIndex,
       allTerminalsByWs,
+      allDraftsByWs,
       settings.manualTabPins,
       settings.sessionSort,
       matchedActiveAgentKeys,
       isSearching,
       isFiltering,
+      queryWords,
       filterType,
       filterProviders,
       settings.searchScope,
@@ -1609,7 +1706,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     onUpdatePins: handleUpdateWorkspacePins,
   });
 
-  // Active-tab timestamps per workspace (max lastActivityAt / min createdAt across active sessions & terminals).
+  // Active-tab timestamps per workspace (max lastActivityAt / min createdAt across active sessions, terminals, and drafts).
   const workspaceActiveTimes = useMemo(() => {
     const map = new Map<
       string,
@@ -1622,11 +1719,15 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     const wsKeys = new Set<string>();
     for (const key of workspaceAgentIndex.keys()) wsKeys.add(key);
     for (const key of allTerminalsByWs.keys()) wsKeys.add(key);
+    for (const key of allDraftsByWs.keys()) wsKeys.add(key);
 
     for (const wsKey of wsKeys) {
       const wsAgents = workspaceAgentIndex.get(wsKey);
       const termEntries = allTerminalsByWs.get(wsKey) ?? EMPTY_TERM_ENTRIES;
-      if ((wsAgents?.entries.length ?? 0) + termEntries.length === 0) continue;
+      const draftEntries = allDraftsByWs.get(wsKey) ?? EMPTY_DRAFT_ENTRIES;
+      if ((wsAgents?.entries.length ?? 0) + termEntries.length + draftEntries.length === 0) {
+        continue;
+      }
 
       let maxActivity = "";
       let minCreated = "";
@@ -1648,6 +1749,14 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
           minCreated = term.createdAt;
         }
       }
+      for (const draft of draftEntries) {
+        if (draft.createdAt && draft.createdAt > maxActivity) {
+          maxActivity = draft.createdAt;
+        }
+        if (draft.createdAt && (!minCreated || draft.createdAt < minCreated)) {
+          minCreated = draft.createdAt;
+        }
+      }
       map.set(wsKey, {
         lastActivityAt: maxActivity,
         createdAt: minCreated,
@@ -1655,7 +1764,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
       });
     }
     return map;
-  }, [workspaceAgentIndex, allTerminalsByWs]);
+  }, [workspaceAgentIndex, allTerminalsByWs, allDraftsByWs]);
 
   // Active workspaces per project: pinned first, then ordered strictly by active child tabs
   // (most recent active tab for "recent", earliest active tab for "created"; empty workspaces fall behind).
@@ -2347,6 +2456,37 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
       }
     },
     [paseo, toast, unpinManualTab, activeWorkspaceRefByKey, requestPruneIfEmpty],
+  );
+
+  const focusDraftTab = useCallback(
+    (wsRef: WorkspaceRef, tabId: string) => {
+      if (workspaceLayout) {
+        try {
+          workspaceLayout(wsRef.id).focus(tabId);
+        } catch {
+          // Ignore if unavailable on another host.
+        }
+      }
+      navigation.openWorkspace(wsRef);
+    },
+    [workspaceLayout, navigation],
+  );
+
+  const closeDraftTab = useCallback(
+    (wsKey: string, wsRef: WorkspaceRef, tabId: string) => {
+      if (!workspaceLayout) return;
+      try {
+        const handle = workspaceLayout(wsRef.id);
+        handle.close(tabId);
+        unpinManualTab(wsKey, tabItemKeyForDraft(tabId));
+        if (!hasOtherOrDraftMainTab(handle.get())) {
+          void requestPruneIfEmpty(wsRef.hostId, wsRef.id, wsKey);
+        }
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "Could not close tab");
+      }
+    },
+    [workspaceLayout, unpinManualTab, requestPruneIfEmpty, toast],
   );
 
   const archiveAgent = useCallback(
@@ -3055,6 +3195,45 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     [navigation, unpinManualTab, promptRenameTerminal, copyWithToast, killTerminal],
   );
 
+  const openDraftContextMenu = useCallback(
+    (
+      x: number,
+      y: number,
+      wsKey: string,
+      wsRef: WorkspaceRef,
+      tabId: string,
+      info: { title: string; pinned: boolean },
+    ) => {
+      const items: ContextMenuItem[] = [
+        {
+          id: "open-draft",
+          label: "Open tab",
+          icon: "SquarePen",
+          onPress: () => focusDraftTab(wsRef, tabId),
+        },
+      ];
+      if (info.pinned) {
+        items.push({
+          id: "unpin-draft",
+          label: "Unpin (restore tab order)",
+          icon: "PinOff",
+          separatorBefore: true,
+          onPress: () => unpinManualTab(wsKey, tabItemKeyForDraft(tabId)),
+        });
+      }
+      items.push({
+        id: "close-draft",
+        label: "Close tab",
+        icon: "X",
+        danger: true,
+        separatorBefore: true,
+        onPress: () => closeDraftTab(wsKey, wsRef, tabId),
+      });
+      setMenu({ title: info.title, x, y, items });
+    },
+    [focusDraftTab, unpinManualTab, closeDraftTab],
+  );
+
   const openArchivedProjectContextMenu = useCallback(
     (x: number, y: number, proj: ArchivedProjectGroup) => {
       const isLabel =
@@ -3204,7 +3383,9 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
       model.rows.some((row) =>
         row.kind === "session"
           ? row.ref.key === activeAgentKey
-          : activeTerminalId !== null && row.ref.id === activeTerminalId,
+          : row.kind === "terminal"
+            ? activeTerminalId !== null && row.ref.id === activeTerminalId
+            : activeDraftTabId !== null && row.draft.tabId === activeDraftTabId,
       );
     const isWorkspaceRowActive = isThisWorkspaceActive && (isCollapsed || !hasActiveChild);
 
@@ -3262,6 +3443,26 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
                     onDelete={(info) => promptDeleteActiveSession(wsRef.key, row.ref, info)}
                     onContextMenu={(x, y, info) =>
                       openSessionContextMenu(x, y, wsRef.key, row.ref, info)
+                    }
+                  />
+                );
+              }
+              if (row.kind === "draft") {
+                return (
+                  <DraftTabRow
+                    key={`${options.keyPrefix}:d:${row.draft.tabId}`}
+                    title={row.draft.title}
+                    depth={row.depth}
+                    isActive={isThisWorkspaceActive && activeDraftTabId === row.draft.tabId}
+                    isManualPinned={isManualPinned}
+                    compact={layout.compact}
+                    g={g}
+                    p={p}
+                    onPress={() => focusDraftTab(wsRef, row.draft.tabId)}
+                    onUnpin={() => unpinManualTab(wsRef.key, row.itemKey)}
+                    onClose={() => closeDraftTab(wsRef.key, wsRef, row.draft.tabId)}
+                    onContextMenu={(x, y, info) =>
+                      openDraftContextMenu(x, y, wsRef.key, wsRef, row.draft.tabId, info)
                     }
                   />
                 );

@@ -24,12 +24,19 @@ export function tabItemKeyForTerminal(terminalId: string): string {
   return `terminal:${terminalId}`;
 }
 
+export function tabItemKeyForDraft(tabId: string): string {
+  return `draft:${tabId}`;
+}
+
 export function tabItemKeyForLayoutTab(tab: PluginLayoutTab): string | null {
   if (tab.panelId === "paseo/agent" && tab.params.agentId !== undefined) {
     return tabItemKeyForAgent(String(tab.params.agentId));
   }
   if (tab.panelId === "paseo/terminal" && tab.params.terminalId !== undefined) {
     return tabItemKeyForTerminal(String(tab.params.terminalId));
+  }
+  if (tab.panelId === "paseo/draft") {
+    return tabItemKeyForDraft(tab.id);
   }
   return null;
 }

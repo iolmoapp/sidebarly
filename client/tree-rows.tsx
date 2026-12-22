@@ -1437,6 +1437,146 @@ export const TerminalRow = memo(function TerminalRow({
   );
 });
 
+export const DraftTabRow = memo(function DraftTabRow({
+  title,
+  depth,
+  isActive,
+  isManualPinned,
+  compact,
+  g,
+  p,
+  onPress,
+  onUnpin,
+  onClose,
+  onContextMenu,
+}: {
+  title: string;
+  depth: number;
+  isActive: boolean;
+  isManualPinned: boolean;
+  compact: boolean;
+  g: SidebarGeometry;
+  p: SidebarPalette;
+  onPress(): void;
+  onUnpin(): void;
+  onClose(): void;
+  onContextMenu(x: number, y: number, info: { title: string; pinned: boolean }): void;
+}) {
+  const [rowHovered, setRowHovered] = useState(false);
+  const [hoveredChild, setHoveredChild] = useState<string | null>(null);
+
+  const hovered = rowHovered || hoveredChild !== null;
+  const setChildHover = (id: string, isOver: boolean) => {
+    setHoveredChild((cur) => (isOver ? id : cur === id ? null : cur));
+  };
+
+  const label = title.trim() || "New Agent";
+  const paddingLeft = g.railBaseX + depth * g.indentStep - 15;
+  const handleContextMenu = (x: number, y: number) =>
+    onContextMenu(x, y, { title: label, pinned: isManualPinned });
+  const webProps = webContextMenuProps(handleContextMenu);
+  const showHoverBar = Platform.OS === "web" && !compact && hovered;
+
+  return (
+    <View style={{ position: "relative", paddingHorizontal: 6 }} {...webProps}>
+      <TreeGuides depth={depth} g={g} p={p} />
+      {isActive ? (
+        <View
+          pointerEvents="none"
+          style={{
+            position: "absolute",
+            left: 2,
+            top: 4,
+            bottom: 4,
+            width: 3,
+            borderRadius: 2,
+            backgroundColor: p.activeBar,
+          }}
+        />
+      ) : null}
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`Open ${label}`}
+        onHoverIn={() => setRowHovered(true)}
+        onHoverOut={() => setRowHovered(false)}
+        onPress={onPress}
+        onLongPress={() => handleContextMenu(24, 24)}
+        style={({ pressed }) => ({
+          flexDirection: "row",
+          alignItems: "center",
+          minHeight: g.rowHeight,
+          paddingLeft,
+          paddingRight: 4,
+          paddingVertical: g.rowPadY,
+          borderRadius: 7,
+          borderWidth: 1,
+          borderColor: isActive ? p.activeBorder : "transparent",
+          gap: 7,
+          backgroundColor: isActive
+            ? p.activeFill
+            : pressed
+              ? p.pressed
+              : hovered
+                ? p.hover
+                : "transparent",
+        })}
+      >
+        <View
+          style={{
+            width: 16,
+            alignItems: "center",
+            justifyContent: "center",
+          }}
+        >
+          <Icon
+            name="SquarePen"
+            size={g.iconSize - 1}
+            color={isActive ? p.foreground : p.foregroundMuted}
+          />
+        </View>
+        <Text
+          numberOfLines={1}
+          style={{
+            flex: 1,
+            color: p.foreground,
+            fontSize: g.fontSize,
+            fontWeight: isActive ? "600" : "400",
+          }}
+        >
+          {label}
+        </Text>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
+          {showHoverBar ? (
+            <ActionIconButton
+              icon="X"
+              label={`Close ${label}`}
+              onPress={() => {
+                setHoveredChild(null);
+                onClose();
+              }}
+              onHoverChange={(h) => setChildHover("close", h)}
+              p={p}
+              size={12.5}
+              danger
+            />
+          ) : null}
+          {isManualPinned ? (
+            <ManualPinButton
+              itemLabel={label}
+              onUnpin={() => {
+                setHoveredChild(null);
+                onUnpin();
+              }}
+              onHoverChange={(h) => setChildHover("pin", h)}
+              p={p}
+            />
+          ) : null}
+        </View>
+      </Pressable>
+    </View>
+  );
+});
+
 interface ArchivedWorkspaceDisplayInfo {
   readonly title: string;
   readonly rawName: string;
