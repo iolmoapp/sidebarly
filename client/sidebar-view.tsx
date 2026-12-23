@@ -128,6 +128,8 @@ import {
   getDraftIdForTabId,
   hasPendingWorkspaceNewTabLaunch,
   queueWorkspaceNewTabLaunch,
+  registerSidebarThemeColors,
+  registerTerminalKillBridge,
   tryLaunchWorkspaceNewTab,
 } from "./workspace-launcher";
 import {
@@ -2781,6 +2783,31 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     },
     [paseo, toast, unpinManualTab, activeWorkspaceRefByKey, requestPruneIfEmpty],
   );
+
+  // Sync live Paseo theme colors to Sidebarly's compact Usage sidebar icons (desktop & mobile).
+  useEffect(() => {
+    registerSidebarThemeColors({
+      foreground: p.foreground,
+      foregroundMuted: p.foregroundMuted,
+    });
+  }, [p.foreground, p.foregroundMuted]);
+
+  // Bridge top-bar terminal × close directly to the sidebar trash-can killTerminal handler.
+  useEffect(() => {
+    return registerTerminalKillBridge((terminalId, serverId) => {
+      for (const [wsKey, entries] of allTerminalsByWsRef.current.entries()) {
+        const hit = entries.find(
+          (entry) =>
+            entry.ref.id === terminalId && (!serverId || entry.ref.hostId === serverId),
+        );
+        if (hit) {
+          void killTerminal(wsKey, hit.ref);
+          return true;
+        }
+      }
+      return false;
+    });
+  }, [killTerminal]);
 
   const focusDraftTab = useCallback(
     (wsRef: WorkspaceRef, tabId: string) => {

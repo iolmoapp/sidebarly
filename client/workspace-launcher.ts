@@ -1,7 +1,17 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
-import { createContext, createElement, isValidElement, useContext, type ReactElement } from "react";
-import { Platform } from "react-native";
+import {
+  cloneElement,
+  createContext,
+  createElement,
+  isValidElement,
+  useContext,
+  useEffect,
+  useState,
+  type ComponentType,
+  type ReactElement,
+} from "react";
+import { Alert, Platform } from "react-native";
 import * as jsxRuntimeNs from "react/jsx-runtime";
 import {
   MobileNativeTabRowWrapper,
@@ -54,6 +64,17 @@ interface TerminalTabTarget {
   readonly terminalId: string;
 }
 
+export type TerminalKillBridge = (
+  terminalId: string,
+  serverId?: string,
+  workspaceId?: string,
+) => boolean;
+
+export interface SidebarThemeColors {
+  readonly foreground: string;
+  readonly foregroundMuted: string;
+}
+
 interface LauncherHubState {
   readonly launchersByWsKey: Map<string, WorkspaceLauncherLike>;
   readonly draftOpenersByWsKey: Map<string, DraftTabOpener>;
@@ -65,9 +86,15 @@ interface LauncherHubState {
   readonly tabIdByDraftIdByWsKey: Map<string, Map<string, string>>;
   readonly observedWorkspaceKeyById: Map<string, string>;
   readonly terminalByTabId: Map<string, TerminalTabTarget>;
+  readonly terminalByTerminalId: Map<string, TerminalTabTarget>;
+  readonly recentlyKilledTerminalIds: Map<string, number>;
   readonly reordererReadyListeners: Set<(wsKey: string) => void>;
   readonly launcherReadyListeners: Set<(wsKey: string) => void>;
   readonly workspaceObservedListeners: Set<(workspaceId: string, internalWsKey: string) => void>;
+  readonly themeListeners: Set<() => void>;
+  terminalKillBridge: TerminalKillBridge | null;
+  sidebarThemeColors: SidebarThemeColors;
+  usageLabel: string;
   client: PluginClientContext | null;
   ownHostId: string | null;
   lastLauncher: WorkspaceLauncherLike | null;
@@ -83,8 +110,12 @@ interface PatchedRuntimeState {
   refCount: number;
 }
 
-const PATCH_STATE_KEY = Symbol.for("sidebarly.workspaceLauncherPatch.v2");
-const HUB_STATE_KEY = Symbol.for("sidebarly.workspaceLauncherHub.v4");
+const PATCH_STATE_KEY = Symbol.for("sidebarly.workspaceLauncherPatch.v3");
+const HUB_STATE_KEY = Symbol.for("sidebarly.workspaceLauncherHub.v5");
+const DEFAULT_THEME_COLORS: SidebarThemeColors = {
+  foreground: "#e4e4e7",
+  foregroundMuted: "#a1a1aa",
+};
 const MAX_TRACKED_WORKSPACES = 64;
 
 function getLauncherHub(): LauncherHubState {
@@ -112,6 +143,18 @@ function getLauncherHub(): LauncherHubState {
     if (!mutable.terminalByTabId) {
       mutable.terminalByTabId = new Map<string, TerminalTabTarget>();
     }
+    if (!mutable.terminalByTerminalId) {
+      mutable.terminalByTerminalId = new Map<string, TerminalTabTarget>();
+    }
+    if (!mutable.recentlyKilledTerminalIds) {
+      mutable.recentlyKilledTerminalIds = new Map<string, number>();
+    }
+    if (!mutable.themeListeners) {
+      mutable.themeListeners = new Set<() => void>();
+    }
+    if (!("terminalKillBridge" in mutable)) mutable.terminalKillBridge = null;
+    if (!mutable.sidebarThemeColors) mutable.sidebarThemeColors = DEFAULT_THEME_COLORS;
+    if (typeof mutable.usageLabel !== "string" || !mutable.usageLabel) mutable.usageLabel = "Usage";
     if (!("client" in mutable)) mutable.client = null;
     if (!("ownHostId" in mutable)) mutable.ownHostId = null;
     return existing as LauncherHubState;
@@ -127,9 +170,15 @@ function getLauncherHub(): LauncherHubState {
     tabIdByDraftIdByWsKey: new Map(),
     observedWorkspaceKeyById: new Map(),
     terminalByTabId: new Map(),
+    terminalByTerminalId: new Map(),
+    recentlyKilledTerminalIds: new Map(),
     reordererReadyListeners: new Set(),
     launcherReadyListeners: new Set(),
     workspaceObservedListeners: new Set(),
+    themeListeners: new Set(),
+    terminalKillBridge: null,
+    sidebarThemeColors: DEFAULT_THEME_COLORS,
+    usageLabel: "Usage",
     client: null,
     ownHostId: null,
     lastLauncher: null,
@@ -138,6 +187,36 @@ function getLauncherHub(): LauncherHubState {
   };
   g[HUB_STATE_KEY] = created;
   return created;
+}
+
+/** Connects Sidebarly's sidebar trash-can kill handler so top-bar terminal × matches it identically. */
+export function registerTerminalKillBridge(bridge: TerminalKillBridge): () => void {
+  const hub = getLauncherHub();
+  hub.terminalKillBridge = bridge;
+  return () => {
+    if (hub.terminalKillBridge === bridge) {
+      hub.terminalKillBridge = null;
+    }
+  };
+}
+
+/** Publishes Paseo's live theme colors from SidebarlyView to compact sidebar chrome icons. */
+export function registerSidebarThemeColors(colors: SidebarThemeColors): void {
+  const hub = getLauncherHub();
+  if (
+    hub.sidebarThemeColors.foreground === colors.foreground &&
+    hub.sidebarThemeColors.foregroundMuted === colors.foregroundMuted
+  ) {
+    return;
+  }
+  hub.sidebarThemeColors = colors;
+  for (const listener of hub.themeListeners) {
+    try {
+      listener();
+    } catch {
+      // Ignore subscriber errors.
+    }
+  }
 }
 
 const TERMINAL_TAB_CTX_KEY = Symbol.for("sidebarly.terminalTabCloseCtx.v1");
@@ -154,6 +233,20 @@ function getTerminalTabCloseContext(): ReturnType<typeof createContext<TerminalT
 
 const TerminalTabCloseCtx = getTerminalTabCloseContext();
 
+const USAGE_ACTION_CTX_KEY = Symbol.for("sidebarly.usageActionCtx.v1");
+
+function getUsageActionContext(): ReturnType<typeof createContext<(() => void) | null>> {
+  const g = globalThis as Record<symbol, ReturnType<typeof createContext<(() => void) | null>> | undefined>;
+  let ctx = g[USAGE_ACTION_CTX_KEY];
+  if (!ctx) {
+    ctx = createContext<(() => void) | null>(null);
+    g[USAGE_ACTION_CTX_KEY] = ctx;
+  }
+  return ctx;
+}
+
+const SidebarlyUsageActionCtx = getUsageActionContext();
+
 function splitInternalWorkspaceKey(wsKey: string): { serverId: string; workspaceId: string } | null {
   const colonIdx = wsKey.indexOf(":");
   if (colonIdx <= 0 || colonIdx >= wsKey.length - 1) return null;
@@ -163,12 +256,31 @@ function splitInternalWorkspaceKey(wsKey: string): { serverId: string; workspace
   };
 }
 
+function storeTerminalTarget(hub: LauncherHubState, target: TerminalTabTarget): void {
+  if (target.tabId) {
+    hub.terminalByTabId.set(target.tabId, target);
+    if (hub.terminalByTabId.size > 512) {
+      const oldest = hub.terminalByTabId.keys().next().value;
+      if (oldest !== undefined) hub.terminalByTabId.delete(oldest);
+    }
+  }
+  if (target.terminalId) {
+    hub.terminalByTerminalId.set(target.terminalId, target);
+    if (hub.terminalByTerminalId.size > 512) {
+      const oldest = hub.terminalByTerminalId.keys().next().value;
+      if (oldest !== undefined) hub.terminalByTerminalId.delete(oldest);
+    }
+  }
+}
+
 function recordObservedTerminalTabs(hub: LauncherHubState, wsKey: string, rawTabs: readonly unknown[]): void {
   const parsedWs = splitInternalWorkspaceKey(wsKey);
   if (!parsedWs) return;
   for (const raw of rawTabs) {
-    const rec = asRecord(raw);
-    if (!rec) continue;
+    const outer = asRecord(raw);
+    if (!outer) continue;
+    // WorkspaceDesktopTabsRow passes `{ tab: { tabId, target }, ... }` while MobileWorkspaceTabSwitcher passes flat `{ tabId, target }`.
+    const rec = asRecord(outer.tab) ?? outer;
     const tabId =
       typeof rec.tabId === "string" && rec.tabId
         ? rec.tabId
@@ -178,16 +290,12 @@ function recordObservedTerminalTabs(hub: LauncherHubState, wsKey: string, rawTab
     const target = asRecord(rec.target);
     if (!tabId || !target) continue;
     if (target.kind === "terminal" && typeof target.terminalId === "string" && target.terminalId) {
-      hub.terminalByTabId.set(tabId, {
+      storeTerminalTarget(hub, {
         tabId,
         serverId: parsedWs.serverId,
         workspaceId: parsedWs.workspaceId,
         terminalId: target.terminalId,
       });
-      if (hub.terminalByTabId.size > 512) {
-        const oldest = hub.terminalByTabId.keys().next().value;
-        if (oldest !== undefined) hub.terminalByTabId.delete(oldest);
-      }
     } else if (hub.terminalByTabId.has(tabId)) {
       hub.terminalByTabId.delete(tabId);
     }
@@ -217,7 +325,7 @@ function resolveTerminalTabTarget(
         workspaceId: parsedWs.workspaceId,
         terminalId: String(tab.params.terminalId),
       };
-      hub.terminalByTabId.set(tabId, target);
+      storeTerminalTarget(hub, target);
       return target;
     }
   } catch {
@@ -227,23 +335,54 @@ function resolveTerminalTabTarget(
 }
 
 function tryKillTerminalTabImmediately(hub: LauncherHubState, target: TerminalTabTarget): boolean {
+  if (!target.terminalId) return false;
+  const now = Date.now();
+  const prevKill = hub.recentlyKilledTerminalIds.get(target.terminalId);
+  if (prevKill !== undefined && now - prevKill < 3000) {
+    // Absorb rapid double-clicks on × without sending a duplicate kill or opening Paseo's confirm dialog.
+    return true;
+  }
+  hub.recentlyKilledTerminalIds.set(target.terminalId, now);
+  if (hub.recentlyKilledTerminalIds.size > 64) {
+    for (const [id, ts] of hub.recentlyKilledTerminalIds) {
+      if (now - ts >= 3000) hub.recentlyKilledTerminalIds.delete(id);
+    }
+  }
+  if (target.tabId) hub.terminalByTabId.delete(target.tabId);
+  hub.terminalByTerminalId.delete(target.terminalId);
+
+  // Prefer SidebarlyView's exact sidebar trash-can kill handler (multi-host + unpin + empty workspace prune).
+  if (hub.terminalKillBridge) {
+    try {
+      if (
+        hub.terminalKillBridge(
+          target.terminalId,
+          target.serverId || undefined,
+          target.workspaceId || undefined,
+        )
+      ) {
+        return true;
+      }
+    } catch {
+      // Fall through to direct client kill below.
+    }
+  }
+
   const client = hub.client;
-  if (!client) return false;
-  if (hub.ownHostId && target.serverId && target.serverId !== hub.ownHostId) {
+  if (!client) {
+    hub.recentlyKilledTerminalIds.delete(target.terminalId);
     return false;
   }
-  hub.terminalByTabId.delete(target.tabId);
-  void (async () => {
-    try {
-      await client.paseo.terminals.ref(target.terminalId).kill();
-    } catch {
-      try {
-        client.workspaceLayout(target.workspaceId).close(target.tabId);
-      } catch {
-        // Ignore if tab is already closed.
-      }
-    }
-  })();
+  if (hub.ownHostId && target.serverId && target.serverId !== hub.ownHostId) {
+    hub.recentlyKilledTerminalIds.delete(target.terminalId);
+    return false;
+  }
+  void client.paseo.terminals
+    .ref(target.terminalId)
+    .kill()
+    .catch(() => {
+      // Never fall back to workspaceLayout.close(), which triggers Paseo's confirmation alert.
+    });
   return true;
 }
 
@@ -284,7 +423,7 @@ function extractTerminalTargetFromTabProps(
       workspaceId: parsedWs?.workspaceId ?? existing?.workspaceId ?? "",
       terminalId: targetObj.terminalId,
     };
-    hub.terminalByTabId.set(tabId, resolved);
+    storeTerminalTarget(hub, resolved);
     return resolved;
   }
   if (tabId && hub.terminalByTabId.has(tabId)) {
@@ -302,6 +441,7 @@ function isCloseButtonElementProps(props: Record<string, unknown>): boolean {
   const title = typeof props.title === "string" ? props.title : "";
   const testID = typeof props.testID === "string" ? props.testID : "";
   return (
+    /^workspace-terminal-close-/.test(testID) ||
     /^close\b/i.test(a11y) ||
     /^close\b/i.test(title) ||
     /tab-close|close-tab|close-terminal/i.test(testID)
@@ -494,32 +634,40 @@ function enhanceDesktopTerminalTabClose(
   // 3. Close button Pressable rendered inside a terminal tab context (or matching terminal close testID).
   if (type !== TerminalTabCloseButtonWrapper && isCloseButtonElementProps(props)) {
     const testID = typeof props.testID === "string" ? props.testID : "";
-    const directMatch = /^(?:workspace-)?tab-close-(.+)$/.exec(testID);
-    if (directMatch?.[1]) {
-      const directTarget = hub.terminalByTabId.get(directMatch[1]);
-      if (directTarget) {
-        const origOnPress = props.onPress as (ev?: unknown) => void;
-        return orig(
-          type,
-          {
-            ...props,
-            onPress: (ev?: unknown) => {
-              if (tryKillTerminalTabImmediately(hub, directTarget)) {
-                if (
-                  ev &&
-                  typeof ev === "object" &&
-                  typeof (ev as { stopPropagation?: unknown }).stopPropagation === "function"
-                ) {
-                  (ev as { stopPropagation: () => void }).stopPropagation();
-                }
-                return;
+    const terminalCloseMatch = /^workspace-terminal-close-(.+)$/.exec(testID);
+    const tabCloseMatch = /^(?:workspace-)?tab-close-(.+)$/.exec(testID);
+    const directTarget = terminalCloseMatch?.[1]
+      ? (hub.terminalByTerminalId.get(terminalCloseMatch[1]) ?? {
+          tabId: "",
+          serverId: hub.ownHostId ?? "",
+          workspaceId: "",
+          terminalId: terminalCloseMatch[1],
+        })
+      : tabCloseMatch?.[1]
+        ? hub.terminalByTabId.get(tabCloseMatch[1])
+        : undefined;
+    if (directTarget) {
+      const origOnPress = props.onPress as (ev?: unknown) => void;
+      return orig(
+        type,
+        {
+          ...props,
+          onPress: (ev?: unknown) => {
+            if (tryKillTerminalTabImmediately(hub, directTarget)) {
+              if (
+                ev &&
+                typeof ev === "object" &&
+                typeof (ev as { stopPropagation?: unknown }).stopPropagation === "function"
+              ) {
+                (ev as { stopPropagation: () => void }).stopPropagation();
               }
-              origOnPress(ev);
-            },
+              return;
+            }
+            origOnPress(ev);
           },
-          key,
-        );
-      }
+        },
+        key,
+      );
     }
     return origJsx(
       TerminalTabCloseButtonWrapper,
@@ -534,6 +682,356 @@ function enhanceDesktopTerminalTabClose(
   }
 
   return null;
+}
+
+/** Stable module-level CircleGauge icon adapter for Paseo's DensityIcon / FooterIconButton. */
+function UsageCircleGaugeIcon({ size, color }: { readonly size?: number; readonly color?: string }) {
+  return createElement(Icon, {
+    icon: "CircleGauge",
+    size: size ?? 16,
+    color: color ?? "currentColor",
+  });
+}
+
+function useSidebarForegroundColor(): string {
+  const hub = getLauncherHub();
+  const [fg, setFg] = useState<string>(() => hub.sidebarThemeColors.foreground);
+  useEffect(() => {
+    setFg(hub.sidebarThemeColors.foreground);
+    const listener = () => setFg(hub.sidebarThemeColors.foreground);
+    hub.themeListeners.add(listener);
+    return () => {
+      hub.themeListeners.delete(listener);
+    };
+  }, [hub]);
+  return fg;
+}
+
+function SidebarlyDesktopUsageIcon({
+  FooterIconButton,
+  label,
+}: {
+  readonly FooterIconButton: ComponentType<Record<string, unknown>>;
+  readonly label: string;
+}) {
+  const openUsage = useContext(SidebarlyUsageActionCtx);
+  if (!openUsage) return null;
+  return createElement(FooterIconButton, {
+    onPress: openUsage,
+    testID: "sidebar-usage-icon",
+    label,
+    icon: UsageCircleGaugeIcon,
+  });
+}
+
+function SidebarlyMobileUsageButton({
+  ToolbarButton,
+  glyphSize,
+  label,
+}: {
+  readonly ToolbarButton: ComponentType<Record<string, unknown>>;
+  readonly glyphSize: number;
+  readonly label: string;
+}) {
+  const openUsage = useContext(SidebarlyUsageActionCtx);
+  const fgColor = useSidebarForegroundColor();
+  if (!openUsage) return null;
+  return createElement(
+    ToolbarButton,
+    {
+      size: "floating",
+      compact: true,
+      label,
+      onPress: openUsage,
+      testID: "sidebar-usage-icon",
+    },
+    createElement(Icon, {
+      icon: "CircleGauge",
+      size: glyphSize,
+      color: fgColor,
+    }),
+  );
+}
+
+function isReactComponentType(
+  value: unknown,
+): value is ComponentType<Record<string, unknown>> {
+  return (
+    typeof value === "function" ||
+    (typeof value === "object" && value !== null && "$$typeof" in value)
+  );
+}
+
+function containsTestID(node: unknown, targetTestID: string, depth = 0): boolean {
+  if (depth > 5 || !node) return false;
+  if (Array.isArray(node)) {
+    return node.some((child) => containsTestID(child, targetTestID, depth));
+  }
+  if (!isValidElement(node)) return false;
+  const props = asRecord(node.props);
+  if (!props) return false;
+  if (props.testID === targetTestID) return true;
+  return containsTestID(props.children, targetTestID, depth + 1);
+}
+
+function isUsageSidebarProviderProps(type: unknown, props: Record<string, unknown>): boolean {
+  if (type === SidebarlyUsageActionCtx.Provider) return false;
+  if (typeof props.value !== "function" || props.value.length !== 0) return false;
+  if (!Array.isArray(props.children) || props.children.length !== 2) return false;
+  if (!type || typeof type !== "object") return false;
+  const first = props.children[0];
+  // Desktop SidebarFooter: children[0] is <View testID="sidebar-footer">
+  if (isValidElement(first)) {
+    const fp = asRecord(first.props);
+    if (fp?.testID === "sidebar-footer") return true;
+  }
+  // Mobile PhoneSidebarChrome: children[0] is [SidebarListBottomInsetsProvider, PhoneFloatingControls | null]
+  if (Array.isArray(first) && first.length === 2 && isValidElement(first[0])) {
+    const c0Props = asRecord(first[0].props);
+    const insets = asRecord(c0Props?.insets);
+    if (insets && typeof insets.list === "number" && typeof insets.toasts === "number") {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isBuiltinUsageSidebarItem(item: unknown): boolean {
+  const rec = asRecord(item);
+  return Boolean(rec && rec.kind === "builtin" && rec.id === "usage");
+}
+
+function findDesktopFooterIconButtonType(
+  children: readonly unknown[],
+): ComponentType<Record<string, unknown>> | null {
+  for (const idx of [0, 3, 4, 9]) {
+    const child = children[idx];
+    if (!isValidElement(child) || !isReactComponentType(child.type)) continue;
+    const p = asRecord(child.props);
+    if (typeof p?.testID === "string" && p.testID.startsWith("sidebar-") && typeof p.onPress === "function") {
+      return child.type;
+    }
+  }
+  return null;
+}
+
+/**
+ * Turns Paseo's bulky Usage sidebar row into a compact CircleGauge symbol on both Desktop
+ * (inline in `sidebar-footer-bottom-line` beside Add project / Hosts / Schedules / Archived)
+ * and Mobile (removed from top `PhoneListTopView` and placed inside the bottom floating bar).
+ */
+function enhanceCompactSidebarUsage(
+  hub: LauncherHubState,
+  orig: JsxFn,
+  origJsx: JsxFn,
+  origJsxs: JsxFn,
+  type: unknown,
+  props: Record<string, unknown>,
+  key: unknown,
+): unknown | null {
+  // Capture localized Usage label if UsageItemButton ever renders.
+  if (
+    typeof props.label === "string" &&
+    props.label.length > 0 &&
+    typeof props.errorLabel === "string" &&
+    typeof props.typographyKey === "string" &&
+    typeof props.onPress === "function" &&
+    asRecord(props.state)
+  ) {
+    hub.usageLabel = props.label;
+  }
+
+  // 1. Capture Paseo's UsageSidebarRoot openUsage action context for both Desktop & Mobile.
+  if (isUsageSidebarProviderProps(type, props)) {
+    const rawChildren = props.children as readonly unknown[];
+    const mainTree = rawChildren[0];
+    const wrappedMain = Array.isArray(mainTree)
+      ? origJsxs(SidebarlyUsageActionCtx.Provider, {
+          value: props.value,
+          children: mainTree,
+        })
+      : origJsx(SidebarlyUsageActionCtx.Provider, {
+          value: props.value,
+          children: mainTree,
+        });
+    return orig(
+      type,
+      {
+        ...props,
+        children: [wrappedMain, rawChildren[1]],
+      },
+      key,
+    );
+  }
+
+  // 2. Desktop SidebarFooter container: strip built-in full-row Usage item from footerRows.
+  if (
+    props.testID === "sidebar-footer" &&
+    Array.isArray(props.children) &&
+    props.children.length >= 2 &&
+    isValidElement(props.children[0])
+  ) {
+    const rowsEl = props.children[0] as ReactElement<Record<string, unknown>>;
+    const rowsProps = asRecord(rowsEl.props);
+    if (rowsProps && Array.isArray(rowsProps.visibleItems)) {
+      const visibleItems = rowsProps.visibleItems as readonly unknown[];
+      if (visibleItems.some(isBuiltinUsageSidebarItem)) {
+        const filtered = visibleItems.filter((item) => !isBuiltinUsageSidebarItem(item));
+        const nextChildren = [...props.children];
+        nextChildren[0] = cloneElement(rowsEl, { visibleItems: filtered });
+        return orig(type, { ...props, children: nextChildren }, key);
+      }
+    }
+  }
+
+  // 3. Desktop sidebar-footer-bottom-line: insert native FooterIconButton CircleGauge symbol.
+  if (
+    props.testID === "sidebar-footer-bottom-line" &&
+    Array.isArray(props.children) &&
+    props.children.length >= 10
+  ) {
+    const children = props.children as readonly unknown[];
+    // Skip if Paseo already placed the usage icon (user turned off "Summary in sidebar").
+    if (children[1] != null || containsTestID(children, "sidebar-usage-icon", 1)) {
+      return null;
+    }
+    const overflowEl = children[8];
+    if (isValidElement(overflowEl)) {
+      const overflowProps = asRecord(overflowEl.props);
+      if (overflowProps && Array.isArray(overflowProps.entries)) {
+        const entries = overflowProps.entries as readonly unknown[];
+        const alreadyInOverflow = entries.some((entry) => {
+          const rec = asRecord(entry);
+          return rec?.kind === "action" && rec.action === "usage";
+        });
+        if (alreadyInOverflow) return null;
+        const nextChildren = [...children];
+        nextChildren[8] = cloneElement(overflowEl as ReactElement<Record<string, unknown>>, {
+          entries: [{ kind: "action", action: "usage" }, ...entries],
+        });
+        return orig(type, { ...props, children: nextChildren }, key);
+      }
+    }
+    const FooterIconButton = findDesktopFooterIconButtonType(children);
+    if (FooterIconButton) {
+      const nextChildren = [...children];
+      nextChildren[1] = createElement(SidebarlyDesktopUsageIcon, {
+        key: "sidebarly-usage-icon",
+        FooterIconButton,
+        label: hub.usageLabel,
+      });
+      return orig(type, { ...props, children: nextChildren }, key);
+    }
+  }
+
+  // 4. Mobile PhoneListTopView: remove the full-width Usage row from the very top of the sidebar.
+  if (
+    Array.isArray(props.children) &&
+    props.children.length === 4 &&
+    props.children[1] != null &&
+    isValidElement(props.children[0]) &&
+    isValidElement(props.children[1]) &&
+    containsTestID(props.children[0], "sidebar-phone-logo")
+  ) {
+    const nextChildren = [props.children[0], null, props.children[2], props.children[3]];
+    return orig(type, { ...props, children: nextChildren }, key);
+  }
+
+  // 5. Mobile PhoneFloatingControls FloatingCapsule: place CircleGauge symbol beside Search/Settings/More.
+  if (
+    Array.isArray(props.children) &&
+    props.children.length === 3 &&
+    isValidElement(props.children[0]) &&
+    isValidElement(props.children[1]) &&
+    isValidElement(props.children[2])
+  ) {
+    const c0 = asRecord(props.children[0].props);
+    const c1 = asRecord(props.children[1].props);
+    const c2 = asRecord(props.children[2].props);
+    if (
+      c0?.testID === "sidebar-search" &&
+      c1?.testID === "sidebar-settings" &&
+      typeof c2?.glyphSize === "number" &&
+      isReactComponentType(props.children[0].type)
+    ) {
+      const ToolbarButton = props.children[0].type;
+      const mobileUsageBtn = createElement(SidebarlyMobileUsageButton, {
+        key: "sidebarly-mobile-usage-icon",
+        ToolbarButton,
+        glyphSize: c2.glyphSize,
+        label: hub.usageLabel,
+      });
+      return orig(
+        type,
+        {
+          ...props,
+          children: [props.children[0], mobileUsageBtn, props.children[1], props.children[2]],
+        },
+        key,
+      );
+    }
+  }
+
+  // 6. Mobile PhoneMoreSheet: suppress duplicate Usage entry when already shown in bottom pill.
+  if (
+    props.testID === "sidebar-more-sheet" &&
+    Array.isArray(props.children) &&
+    props.children.length >= 6 &&
+    props.children[0] != null &&
+    containsTestID(props.children[0], "sidebar-usage-icon")
+  ) {
+    const nextChildren = [...props.children];
+    nextChildren[0] = null;
+    return orig(type, { ...props, children: nextChildren }, key);
+  }
+
+  return null;
+}
+
+const NATIVE_ALERT_BYPASS_KEY = Symbol.for("sidebarly.nativeTerminalAlertBypass.v1");
+
+function installNativeTerminalAlertBypass(): () => void {
+  if (Platform.OS === "web" || typeof Alert?.alert !== "function") {
+    return () => {};
+  }
+  const g = globalThis as Record<symbol, { orig: typeof Alert.alert; refs: number } | undefined>;
+  let state = g[NATIVE_ALERT_BYPASS_KEY];
+  if (!state) {
+    const orig = Alert.alert.bind(Alert);
+    state = { orig, refs: 0 };
+    try {
+      Alert.alert = (title, message, buttons, options) => {
+        if (typeof message === "string" && message.includes(TERMINAL_CLOSE_CONFIRM_PHRASE)) {
+          const confirmBtn = Array.isArray(buttons)
+            ? (buttons.find((b) => b.style === "destructive") ??
+              buttons.find((b) => b.style !== "cancel"))
+            : undefined;
+          if (confirmBtn?.onPress) {
+            confirmBtn.onPress();
+            return;
+          }
+        }
+        orig(title, message, buttons, options);
+      };
+      g[NATIVE_ALERT_BYPASS_KEY] = state;
+    } catch {
+      return () => {};
+    }
+  }
+  state.refs += 1;
+  return () => {
+    const cur = g[NATIVE_ALERT_BYPASS_KEY];
+    if (!cur) return;
+    cur.refs = Math.max(0, cur.refs - 1);
+    if (cur.refs === 0) {
+      try {
+        Alert.alert = cur.orig;
+      } catch {
+        // Ignore read-only Alert.alert.
+      }
+      delete g[NATIVE_ALERT_BYPASS_KEY];
+    }
+  };
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -1216,8 +1714,14 @@ function enhanceMobileNativeTabElement(
 export function installWorkspaceLauncher(client?: PluginClientContext): () => void {
   setMobileNativeReorderExecutor(tryReorderWorkspacePaneTabs);
   const stopConfirmBypass = installTerminalConfirmBypass();
+  const stopNativeAlertBypass = installNativeTerminalAlertBypass();
   const runtime = resolveMutableJsxRuntime();
-  if (!runtime) return stopConfirmBypass;
+  if (!runtime) {
+    return () => {
+      stopNativeAlertBypass();
+      stopConfirmBypass();
+    };
+  }
 
   const hub = getLauncherHub();
   if (client) {
@@ -1251,6 +1755,16 @@ export function installWorkspaceLauncher(client?: PluginClientContext): () => vo
       ): unknown {
         if (nextState.refCount > 0 && props && typeof props === "object") {
           observePaseoWorkspaceProps(hub, props);
+          const compactUsage = enhanceCompactSidebarUsage(
+            hub,
+            orig,
+            origJsx,
+            origJsxs,
+            type,
+            props,
+            key,
+          );
+          if (compactUsage !== null) return compactUsage;
           const termClose = enhanceDesktopTerminalTabClose(hub, orig, origJsx, type, props, key);
           if (termClose !== null) return termClose;
           const enhanced = enhanceMobileNativeTabElement(orig, type, props, key);
@@ -1270,12 +1784,15 @@ export function installWorkspaceLauncher(client?: PluginClientContext): () => vo
     } catch {
       runtime.jsx = origJsx;
       runtime.jsxs = origJsxs;
+      stopNativeAlertBypass();
+      stopConfirmBypass();
       return () => {};
     }
   }
 
   state.refCount += 1;
   return () => {
+    stopNativeAlertBypass();
     stopConfirmBypass();
     clearPendingWorkspaceNewTabLaunch();
     state!.refCount = Math.max(0, state!.refCount - 1);
