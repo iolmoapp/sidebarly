@@ -1,4 +1,5 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
+import { Icon } from "@getpaseo/plugin/client/ui";
 import { createContext, createElement, isValidElement, useContext, type ReactElement } from "react";
 import { Platform } from "react-native";
 import * as jsxRuntimeNs from "react/jsx-runtime";
@@ -357,6 +358,38 @@ function isTerminalCloseConfirmModalProps(props: Record<string, unknown>): (() =
   return confirmFn;
 }
 
+const GEMINI_PROFILE_STAR_ICON = {
+  svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2.2C12 7.6124 16.3876 12 21.8 12C16.3876 12 12 16.3876 12 21.8C12 16.3876 7.6124 12 2.2 12C7.6124 12 12 7.6124 12 2.2Z"/></svg>',
+} as const;
+
+function isUnresolvedGeminiProviderIconProps(props: Record<string, unknown>): boolean {
+  const provider =
+    typeof props.provider === "string"
+      ? props.provider.trim().toLowerCase()
+      : typeof props.icon === "string" && typeof props.size === "number" && !("name" in props)
+        ? props.icon.trim().toLowerCase()
+        : "";
+  if (provider !== "gemini" && provider !== "antigravitly" && provider !== "gem") return false;
+  if (typeof props.size !== "number" || props.size <= 0 || props.size > 48) return false;
+  // Only match small provider-icon primitives (not full screens/rows carrying arbitrary props).
+  for (const k of Object.keys(props)) {
+    if (
+      k !== "provider" &&
+      k !== "icon" &&
+      k !== "hostId" &&
+      k !== "serverId" &&
+      k !== "size" &&
+      k !== "color" &&
+      k !== "style" &&
+      k !== "testID" &&
+      k !== "key"
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function enhanceDesktopTerminalTabClose(
   hub: LauncherHubState,
   orig: JsxFn,
@@ -366,6 +399,17 @@ function enhanceDesktopTerminalTabClose(
   key: unknown,
 ): unknown | null {
   if (!hub.client) return null;
+
+  // 0a. Replace hostless Gemini / Antigravitly ProviderIcon fallbacks (e.g. Terminal profiles menu)
+  // with the crisp solid monochrome Gemini 4-point star so Paseo never falls back to a generic robot.
+  if (type !== Icon && isUnresolvedGeminiProviderIconProps(props)) {
+    return createElement(Icon, {
+      ...(key !== undefined ? { key: key as string | number } : {}),
+      icon: GEMINI_PROFILE_STAR_ICON,
+      size: props.size as number,
+      ...(typeof props.color === "string" ? { color: props.color } : {}),
+    });
+  }
 
   // 0. Fallback for any React confirmation dialog triggered by Cmd+W or tab menu for terminal close.
   const confirmFn = isTerminalCloseConfirmModalProps(props);

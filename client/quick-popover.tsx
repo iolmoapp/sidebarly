@@ -457,6 +457,10 @@ export function FilterPopover({
   );
 }
 
+const GEMINI_PROFILE_STAR_ICON = {
+  svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2.2C12 7.6124 16.3876 12 21.8 12C16.3876 12 12 16.3876 12 21.8C12 16.3876 7.6124 12 2.2 12C7.6124 12 12 7.6124 12 2.2Z"/></svg>',
+} as const;
+
 function guessProfileProvider(profile: TerminalProfileItem): string {
   const hint = (profile.icon || profile.command || profile.name).toLowerCase();
   if (hint.includes("codex")) return "codex";
@@ -468,7 +472,7 @@ function guessProfileProvider(profile: TerminalProfileItem): string {
     hint.includes("gemini") ||
     hint.includes("antigravitly")
   ) {
-    return "antigravitly";
+    return "gemini";
   }
   if (hint.includes("claude")) return "claude";
   if (hint.includes("opencode")) return "opencode";
@@ -544,26 +548,37 @@ export function WorkspaceNewTabPopover({
           <>
             {items.length > 0 ? <Divider p={p} /> : null}
             <SectionLabel label="Terminal profiles" p={p} />
-            {terminalProfiles.map((profile) => (
-              <OptionRow
-                key={profile.id}
-                label={profile.name}
-                leading={
-                  <ProviderIcon
-                    provider={guessProfileProvider(profile)}
-                    hostId={hostId}
-                    size={14}
-                    color={p.foregroundMuted}
-                  />
-                }
-                compact={compact}
-                p={p}
-                onPress={() => {
-                  onClose();
-                  onSelectProfile(profile);
-                }}
-              />
-            ))}
+            {terminalProfiles.map((profile) => {
+              const providerKey = guessProfileProvider(profile);
+              return (
+                <OptionRow
+                  key={profile.id}
+                  label={profile.name}
+                  leading={
+                    providerKey === "gemini" ? (
+                      <Icon
+                        icon={GEMINI_PROFILE_STAR_ICON}
+                        size={14}
+                        color={p.foregroundMuted}
+                      />
+                    ) : (
+                      <ProviderIcon
+                        provider={providerKey}
+                        hostId={hostId}
+                        size={14}
+                        color={p.foregroundMuted}
+                      />
+                    )
+                  }
+                  compact={compact}
+                  p={p}
+                  onPress={() => {
+                    onClose();
+                    onSelectProfile(profile);
+                  }}
+                />
+              );
+            })}
             {onEditProfiles ? (
               <>
                 <Divider p={p} />
