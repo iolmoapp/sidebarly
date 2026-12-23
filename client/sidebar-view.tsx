@@ -119,7 +119,13 @@ import {
   type SidebarDragVisualState,
 } from "./web";
 import {
+  dismissPendingRemoteDraft,
+  markPendingRemoteDraftFocus,
+  usePendingRemoteDrafts,
+} from "./cross-device-sync";
+import {
   clearPendingWorkspaceNewTabLaunch,
+  getDraftIdForTabId,
   hasPendingWorkspaceNewTabLaunch,
   queueWorkspaceNewTabLaunch,
   tryLaunchWorkspaceNewTab,
@@ -560,8 +566,12 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
   const [archivedRev, setArchivedRev] = useState(0);
   const [livePromptUpdates, setLivePromptUpdates] = useState<Record<string, string>>({});
   const knownPromptAtRef = useRef(new Map<string, string>());
+  const removedAgentCleanupRef = useRef<(workspaceId: string, agentId: string) => void>(() => {});
   useSubscription(archivedChangedSub, {}, (event) => {
     setArchivedRev((prev) => (event.rev !== prev ? event.rev : prev));
+    if (event.agentEvent?.action === "removed") {
+      removedAgentCleanupRef.current(event.agentEvent.workspaceId, event.agentEvent.agentId);
+    }
     if (event.promptUpdates && Object.keys(event.promptUpdates).length > 0) {
       setLivePromptUpdates((prev) => {
         let next: Record<string, string> | null = null;
@@ -685,6 +695,32 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     [toast],
   );
 
+  const resolveMainPaneId = useCallback(
+    (wsId: string): string | undefined => {
+      if (!workspaceLayout) return undefined;
+      try {
+        return workspaceLayout(wsId).get().panes.find((pane) => pane.kind === "main")?.id;
+      } catch {
+        return undefined;
+      }
+    },
+    [workspaceLayout],
+  );
+
+  const expandCollapsedWorkspace = useCallback(
+    (wsKey: string) => {
+      update((cur) =>
+        cur.collapsedWorkspaces.includes(wsKey)
+          ? {
+              ...cur,
+              collapsedWorkspaces: cur.collapsedWorkspaces.filter((k) => k !== wsKey),
+            }
+          : cur,
+      );
+    },
+    [update],
+  );
+
   const dispatchNewTabWithRetries = useCallback(
     (
       wsRef: WorkspaceRef,
@@ -700,7 +736,8 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
         newTabShortcutTimerRef.current = setTimeout(() => {
           newTabShortcutTimerRef.current = null;
           if (requirePending && !hasPendingWorkspaceNewTabLaunch(wsRef.key)) return;
-          if (tryLaunchWorkspaceNewTab(wsRef.key, kind, { allowActiveFallback })) {
+          const paneId = resolveMainPaneId(wsRef.id);
+          if (tryLaunchWorkspaceNewTab(wsRef.key, kind, { allowActiveFallback, paneId })) {
             clearPendingWorkspaceNewTabLaunch();
             return;
           }
@@ -722,7 +759,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
       };
       attempt(0);
     },
-    [clearNewTabShortcutTimer, navigation, showNewTabFallbackHint],
+    [clearNewTabShortcutTimer, navigation, resolveMainPaneId, showNewTabFallbackHint],
   );
 
   useEffect(() => {
@@ -747,16 +784,21 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     (wsRef: WorkspaceRef, kind: "agent" | "browser") => {
       clearNewTabShortcutTimer();
       clearPendingWorkspaceNewTabLaunch();
+      expandCollapsedWorkspace(wsRef.key);
+      const mainPaneId = resolveMainPaneId(wsRef.id);
       if (activeWorkspaceKey === wsRef.key) {
         pendingNewTabShortcutRef.current = null;
         navigation.openWorkspace(wsRef);
         dismiss();
         newTabShortcutTimerRef.current = setTimeout(() => {
           newTabShortcutTimerRef.current = null;
-          if (tryLaunchWorkspaceNewTab(wsRef.key, kind, { allowActiveFallback: true })) return;
+          const paneId = resolveMainPaneId(wsRef.id) ?? mainPaneId;
+          if (tryLaunchWorkspaceNewTab(wsRef.key, kind, { allowActiveFallback: true, paneId })) {
+            return;
+          }
           if (Platform.OS === "web" && triggerWorkspaceNewTabShortcut(kind)) return;
           // Cold start fallback: queue for next WorkspaceScreen render + bounded retries.
-          queueWorkspaceNewTabLaunch(wsRef.key, kind, clearNewTabShortcutTimer);
+          queueWorkspaceNewTabLaunch(wsRef.key, kind, clearNewTabShortcutTimer, 5000, paneId);
           dispatchNewTabWithRetries(wsRef, kind, [140, 360], true, true);
         }, 60);
         return;
@@ -766,23 +808,38 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
         kind,
         expiresAt: Date.now() + 5000,
       };
-      queueWorkspaceNewTabLaunch(wsRef.key, kind, () => {
-        pendingNewTabShortcutRef.current = null;
-        clearNewTabShortcutTimer();
-      });
+      queueWorkspaceNewTabLaunch(
+        wsRef.key,
+        kind,
+        () => {
+          pendingNewTabShortcutRef.current = null;
+          clearNewTabShortcutTimer();
+        },
+        5000,
+        mainPaneId,
+      );
       navigation.openWorkspace(wsRef);
       dismiss();
       // Safety net if target workspace stayed mounted in cache without re-rendering.
       newTabShortcutTimerRef.current = setTimeout(() => {
         newTabShortcutTimerRef.current = null;
         if (!hasPendingWorkspaceNewTabLaunch(wsRef.key)) return;
-        if (tryLaunchWorkspaceNewTab(wsRef.key, kind, { allowActiveFallback: false })) {
+        const paneId = resolveMainPaneId(wsRef.id) ?? mainPaneId;
+        if (tryLaunchWorkspaceNewTab(wsRef.key, kind, { allowActiveFallback: false, paneId })) {
           pendingNewTabShortcutRef.current = null;
           clearPendingWorkspaceNewTabLaunch();
         }
       }, 450);
     },
-    [activeWorkspaceKey, clearNewTabShortcutTimer, dismiss, dispatchNewTabWithRetries, navigation],
+    [
+      activeWorkspaceKey,
+      clearNewTabShortcutTimer,
+      dismiss,
+      dispatchNewTabWithRetries,
+      expandCollapsedWorkspace,
+      navigation,
+      resolveMainPaneId,
+    ],
   );
 
   // Open newly created terminals using the live TerminalRef from `useTerminals`
@@ -901,6 +958,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
       },
     ) => {
       const cleanedArgs = cleanTerminalProfileArgs(options?.args);
+      expandCollapsedWorkspace(target.wsRef.key);
 
       let terminalId: string;
       try {
@@ -970,6 +1028,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
       navigation,
       dismiss,
       workspaceLayout,
+      expandCollapsedWorkspace,
     ],
   );
 
@@ -1045,7 +1104,37 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     return refs;
   }, [activeWorkspaceRefByKey, active.workspace, ownHostId]);
 
-  const allDraftsByWs = useWorkspaceDraftTabs(draftTrackedWorkspaces);
+  const localDraftsByWs = useWorkspaceDraftTabs(draftTrackedWorkspaces);
+  const pendingRemoteDraftsByWsId = usePendingRemoteDrafts();
+
+  const allDraftsByWs = useMemo(() => {
+    if (pendingRemoteDraftsByWsId.size === 0) return localDraftsByWs;
+    const merged = new Map<string, readonly DraftTabEntry[]>(localDraftsByWs);
+    for (const [wsId, pendingList] of pendingRemoteDraftsByWsId) {
+      const wsRef = activeWorkspaceRefById.get(wsId);
+      if (!wsRef || (ownHostId && wsRef.hostId !== ownHostId)) continue;
+      const existing = merged.get(wsRef.key) ?? [];
+      const existingIds = new Set(existing.map((e) => e.tabId));
+      const existingDraftIds = new Set(
+        existing.map((e) => getDraftIdForTabId(wsRef.key, e.tabId)),
+      );
+      const additions: DraftTabEntry[] = [];
+      for (const pDraft of pendingList) {
+        if (existingIds.has(pDraft.draftId) || existingDraftIds.has(pDraft.draftId)) continue;
+        additions.push({
+          tabId: pDraft.draftId,
+          workspaceKey: wsRef.key,
+          title: pDraft.title,
+          sortTitle: pDraft.title.toLowerCase(),
+          createdAt: pDraft.createdAt,
+        });
+      }
+      if (additions.length > 0) {
+        merged.set(wsRef.key, [...existing, ...additions]);
+      }
+    }
+    return merged;
+  }, [localDraftsByWs, pendingRemoteDraftsByWsId, activeWorkspaceRefById, ownHostId]);
 
   // Clean up manual pins for ephemeral draft tabs that closed or became real agents.
   const prevDraftTabIdsByWsRef = useRef(new Map<string, Set<string>>());
@@ -1091,6 +1180,10 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
 
     const protectedIds: string[] = [];
     for (const wsId of wsIds) {
+      if (pendingRemoteDraftsByWsId.has(wsId)) {
+        protectedIds.push(wsId);
+        continue;
+      }
       try {
         const state = workspaceLayout(wsId).get();
         if (hasOtherOrDraftMainTab(state)) protectedIds.push(wsId);
@@ -1099,7 +1192,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
       }
     }
     return protectedIds;
-  }, [activeWorkspaceRefById, active.workspace, workspaceLayout]);
+  }, [activeWorkspaceRefById, active.workspace, workspaceLayout, pendingRemoteDraftsByWsId]);
 
   getProtectedWorkspaceIdsRef.current = getProtectedWorkspaceIds;
 
@@ -1715,6 +1808,29 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     },
     [update],
   );
+
+  removedAgentCleanupRef.current = (workspaceId: string, agentId: string) => {
+    const itemKey = tabItemKeyForAgent(agentId);
+    const wsRef = workspaceId ? activeWorkspaceRefById.get(workspaceId) : undefined;
+    if (wsRef) {
+      unpinManualTab(wsRef.key, itemKey);
+      return;
+    }
+    // Fallback if workspaceId was empty: clear matching agent pin from any workspace.
+    update((cur) => {
+      let changed = false;
+      const nextMap = { ...cur.manualTabPins };
+      for (const [wsKey, wsPins] of Object.entries(nextMap)) {
+        if (!(itemKey in wsPins)) continue;
+        changed = true;
+        const copy = { ...wsPins };
+        delete copy[itemKey];
+        if (Object.keys(copy).length === 0) delete nextMap[wsKey];
+        else nextMap[wsKey] = copy;
+      }
+      return changed ? { ...cur, manualTabPins: nextMap } : cur;
+    });
+  };
 
   const handleUpdateProjectWorkspacePins = useCallback(
     (projKey: string, nextPins: Record<string, ManualTabPin>) => {
@@ -2668,11 +2784,12 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
 
   const focusDraftTab = useCallback(
     (wsRef: WorkspaceRef, tabId: string) => {
+      markPendingRemoteDraftFocus(wsRef.id, tabId);
       if (workspaceLayout) {
         try {
           workspaceLayout(wsRef.id).focus(tabId);
         } catch {
-          // Ignore if unavailable on another host.
+          // Ignore if unavailable on another host or pending mount.
         }
       }
       navigation.openWorkspace(wsRef);
@@ -2682,6 +2799,14 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
 
   const closeDraftTab = useCallback(
     (wsKey: string, wsRef: WorkspaceRef, tabId: string) => {
+      const isPendingRemote = Boolean(
+        pendingRemoteDraftsByWsId.get(wsRef.id)?.some((d) => d.draftId === tabId),
+      );
+      if (isPendingRemote) {
+        dismissPendingRemoteDraft(wsRef.id, tabId);
+        unpinManualTab(wsKey, tabItemKeyForDraft(tabId));
+        return;
+      }
       if (!workspaceLayout) return;
       try {
         const handle = workspaceLayout(wsRef.id);
@@ -2694,7 +2819,13 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
         toast.error(err instanceof Error ? err.message : "Could not close tab");
       }
     },
-    [workspaceLayout, unpinManualTab, requestPruneIfEmpty, toast],
+    [
+      pendingRemoteDraftsByWsId,
+      workspaceLayout,
+      unpinManualTab,
+      requestPruneIfEmpty,
+      toast,
+    ],
   );
 
   const archiveAgent = useCallback(

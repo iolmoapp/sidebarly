@@ -15,8 +15,11 @@ import {
   renameWorkspaceRpc,
   restoreWorkspaceRpc,
   searchContentRpc,
+  syncDraftTabRpc,
   unarchiveAgentRpc,
   unarchiveWorkspaceSessionsRpc,
+  type AgentSyncEvent,
+  type DraftSyncEvent,
 } from "./shared/rpc";
 import { createHandlers } from "./server/handlers";
 import { createLocalDaemonPool } from "./server/local-daemon";
@@ -24,6 +27,8 @@ import { createLocalDaemonPool } from "./server/local-daemon";
 interface ArchivedChangedEvent {
   readonly rev: number;
   readonly promptUpdates?: Record<string, string>;
+  readonly draftEvent?: DraftSyncEvent;
+  readonly agentEvent?: AgentSyncEvent;
 }
 
 export default function contribute(server: PluginServerContext) {
@@ -34,6 +39,7 @@ export default function contribute(server: PluginServerContext) {
 
   // Shared live watcher for active agents' lastUserMessageAt changes (new prompts, steers, native unarchives).
   const knownActiveAgentIds = new Set<string>();
+  const knownWorkspaceByAgentId = new Map<string, string>();
   const livePromptByAgentId = new Map<string, string>();
   const lastPromptUpdatedAtMs = new Map<string, number>();
   let hasSeededActiveIds = false;
@@ -52,9 +58,16 @@ export default function contribute(server: PluginServerContext) {
     }
   };
 
-  const notifyArchivedChanged = (promptUpdates?: Record<string, string>) => {
+  const notifyArchivedChanged = (
+    promptUpdates?: Record<string, string>,
+    agentEvent?: AgentSyncEvent,
+  ) => {
     archivedRev += 1;
-    broadcast(promptUpdates ? { rev: archivedRev, promptUpdates } : { rev: archivedRev });
+    broadcast({
+      rev: archivedRev,
+      ...(promptUpdates && Object.keys(promptUpdates).length > 0 ? { promptUpdates } : {}),
+      ...(agentEvent ? { agentEvent } : {}),
+    });
   };
 
   const broadcastPromptUpdates = (promptUpdates: Record<string, string>) => {
@@ -71,6 +84,7 @@ export default function contribute(server: PluginServerContext) {
       const ag = entry.agent;
       if (ag.background || ag.archivedAt) continue;
       nextActiveIds.add(ag.id);
+      if (ag.workspaceId) knownWorkspaceByAgentId.set(ag.id, ag.workspaceId);
       const promptAt = resolveServerAgentPromptAt(ag);
       if (promptAt && livePromptByAgentId.get(ag.id) !== promptAt) {
         livePromptByAgentId.set(ag.id, promptAt);
@@ -82,6 +96,7 @@ export default function contribute(server: PluginServerContext) {
     for (const prevId of [...knownActiveAgentIds]) {
       if (!nextActiveIds.has(prevId)) {
         knownActiveAgentIds.delete(prevId);
+        knownWorkspaceByAgentId.delete(prevId);
         livePromptByAgentId.delete(prevId);
       }
     }
@@ -141,21 +156,41 @@ export default function contribute(server: PluginServerContext) {
             if (msg.type !== "agent_update") return;
             const payload = msg.payload;
             if (payload.kind === "remove") {
-              knownActiveAgentIds.delete(payload.agentId);
+              const wasActive = knownActiveAgentIds.delete(payload.agentId);
+              const prevWsId = knownWorkspaceByAgentId.get(payload.agentId) ?? "";
+              knownWorkspaceByAgentId.delete(payload.agentId);
               livePromptByAgentId.delete(payload.agentId);
+              if (hasSeededActiveIds) {
+                notifyArchivedChanged(
+                  undefined,
+                  wasActive
+                    ? { action: "removed", workspaceId: prevWsId, agentId: payload.agentId }
+                    : undefined,
+                );
+              }
               return;
             }
             if (payload.kind !== "upsert") return;
             const ag = payload.agent;
             if (ag.background) return;
             if (ag.archivedAt) {
-              knownActiveAgentIds.delete(ag.id);
+              const wasActive = knownActiveAgentIds.delete(ag.id);
+              const prevWsId = ag.workspaceId || knownWorkspaceByAgentId.get(ag.id) || "";
+              knownWorkspaceByAgentId.delete(ag.id);
               livePromptByAgentId.delete(ag.id);
+              if (hasSeededActiveIds && wasActive) {
+                notifyArchivedChanged(undefined, {
+                  action: "removed",
+                  workspaceId: prevWsId,
+                  agentId: ag.id,
+                });
+              }
               return;
             }
 
             const wasActive = knownActiveAgentIds.has(ag.id);
             knownActiveAgentIds.add(ag.id);
+            if (ag.workspaceId) knownWorkspaceByAgentId.set(ag.id, ag.workspaceId);
             const promptAt = resolveServerAgentPromptAt(ag);
             const promptChanged = Boolean(promptAt && livePromptByAgentId.get(ag.id) !== promptAt);
             if (promptAt && promptChanged) {
@@ -164,8 +199,18 @@ export default function contribute(server: PluginServerContext) {
             }
 
             if (hasSeededActiveIds && !wasActive) {
-              // Newly active session (e.g. native unarchive or new chat): refresh archived list + push prompt time.
-              notifyArchivedChanged(promptAt ? { [ag.id]: promptAt } : undefined);
+              // Newly active session (e.g. native unarchive or new chat): refresh archived list + sync open tab.
+              notifyArchivedChanged(
+                promptAt ? { [ag.id]: promptAt } : undefined,
+                ag.workspaceId
+                  ? {
+                      action: "added",
+                      workspaceId: ag.workspaceId,
+                      agentId: ag.id,
+                      isSubagent: Boolean(ag.labels?.["paseo.parent-agent-id"]),
+                    }
+                  : undefined,
+              );
             } else if (promptChanged && promptAt) {
               // Real user input (new prompt or mid-turn steer): push prompt timestamp without refetching archive tree.
               broadcastPromptUpdates({ [ag.id]: promptAt });
@@ -195,6 +240,19 @@ export default function contribute(server: PluginServerContext) {
   server.handle(searchContentRpc, handlers.handleSearchContent);
   server.handle(getNewTabMenuRpc, handlers.handleGetNewTabMenu);
   server.handle(launchTerminalRpc, handlers.handleLaunchTerminal);
+  server.handle(syncDraftTabRpc, async (input) => {
+    broadcast({
+      rev: archivedRev,
+      draftEvent: {
+        originClientId: input.clientId,
+        workspaceId: input.workspaceId,
+        action: input.action,
+        draftId: input.draftId,
+        ...(input.title ? { title: input.title } : {}),
+      },
+    });
+    return { ok: true as const };
+  });
 
   server.handle(archivedChangedSub, async (_input, { push, signal, paseo }) => {
     const onChange = (event: ArchivedChangedEvent) => {
@@ -220,9 +278,42 @@ export default function contribute(server: PluginServerContext) {
     return cleanup;
   });
 
-  // Automatically refresh the archived tree when any agent or workspace is archived on this host.
-  server.addHook("agent.archive.after", async () => {
-    notifyArchivedChanged();
+  // Automatically refresh clients when any agent is created or archived on this host (e.g. from mobile).
+  server.addHook("agent.create.after", async ({ agent }) => {
+    if (listeners.size === 0 || agent.background) return;
+    const nowIso = new Date().toISOString();
+    knownActiveAgentIds.add(agent.id);
+    if (agent.workspaceId) knownWorkspaceByAgentId.set(agent.id, agent.workspaceId);
+    if (!livePromptByAgentId.has(agent.id)) {
+      livePromptByAgentId.set(agent.id, nowIso);
+    }
+    lastPromptUpdatedAtMs.set(agent.id, Date.now());
+    notifyArchivedChanged(
+      { [agent.id]: livePromptByAgentId.get(agent.id) ?? nowIso },
+      agent.workspaceId
+        ? {
+            action: "added",
+            workspaceId: agent.workspaceId,
+            agentId: agent.id,
+            isSubagent: Boolean(agent.parentAgentId),
+          }
+        : undefined,
+    );
+  });
+  server.addHook("agent.archive.after", async ({ agent }) => {
+    if (agent.background) {
+      notifyArchivedChanged();
+      return;
+    }
+    knownActiveAgentIds.delete(agent.id);
+    const prevWsId = agent.workspaceId || knownWorkspaceByAgentId.get(agent.id) || "";
+    knownWorkspaceByAgentId.delete(agent.id);
+    livePromptByAgentId.delete(agent.id);
+    notifyArchivedChanged(undefined, {
+      action: "removed",
+      workspaceId: prevWsId,
+      agentId: agent.id,
+    });
   });
   server.addHook("workspace.archive.after", async () => {
     notifyArchivedChanged();

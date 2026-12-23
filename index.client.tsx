@@ -4,6 +4,7 @@ import type {
   PluginSidebarViewProps,
   PluginSurfaceProps,
 } from "@getpaseo/plugin/client";
+import { startCrossDeviceSync } from "./client/cross-device-sync";
 import { SIDEBARLY_VIEW_ID, SidebarlySettingsScreen } from "./client/settings-screen";
 import {
   FOCUS_SEARCH_ACTION_ID,
@@ -16,6 +17,7 @@ import { SidebarlyHostContext, extractHostContext } from "./client/workspace-lay
 export default function contribute(client: PluginClientContext) {
   const hostContext = extractHostContext(client);
   const stopWorkspaceLauncher = installWorkspaceLauncher();
+  const stopCrossDeviceSync = startCrossDeviceSync(client);
 
   function BoundSidebarView(props: PluginSidebarViewProps) {
     return (
@@ -34,6 +36,7 @@ export default function contribute(client: PluginClientContext) {
   }
 
   const cleanups = [
+    stopCrossDeviceSync,
     stopWorkspaceLauncher,
     client.addSidebarView({
       id: SIDEBARLY_VIEW_ID,

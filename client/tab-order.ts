@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { Platform } from "react-native";
 import type {
   PluginLayoutTab,
   PluginPane,
@@ -7,7 +8,10 @@ import type {
   WorkspaceRef,
 } from "@getpaseo/plugin/client";
 import type { ManualTabPin, SortMode, WorkspaceManualTabPins } from "../shared/settings";
-import { scheduleScrollActiveWorkspaceTabIntoView } from "./web";
+import {
+  scheduleAfterBrowserPaint,
+  scheduleScrollActiveWorkspaceTabIntoView,
+} from "./web";
 import {
   subscribeWorkspacePaneReorderer,
   tryReorderWorkspacePaneTabs,
@@ -408,7 +412,14 @@ function applyPaneOrder(
 
   // Primary path: Paseo's native atomic reorderTabsInPane (zero Explorer bounces, works with Browser/plugin tabs).
   if (workspaceKey && tryReorderWorkspacePaneTabs(workspaceKey, pane.id, desiredTabIds)) {
-    return true;
+    try {
+      const verifiedPane = layout.get().panes.find((p) => p.id === pane.id);
+      if (verifiedPane && sameSequence(verifiedPane.tabIds, desiredTabIds)) {
+        return true;
+      }
+    } catch {
+      return true;
+    }
   }
 
   let firstDiff = 0;
@@ -488,6 +499,8 @@ export function useWorkspaceTabSync(input: {
 
   const isSyncingRef = useRef(false);
   const lastObservedByPaneRef = useRef(new Map<string, string[]>());
+  const tabReadyAtRef = useRef(new Map<string, number>());
+  const cancelScrollRef = useRef<(() => void) | null>(null);
   const [layoutTick, setLayoutTick] = useState(0);
 
   // Keep latest values in refs so the layout subscription stays stable without churn.
@@ -511,6 +524,9 @@ export function useWorkspaceTabSync(input: {
   // Subscribe to layout changes for the active workspace to detect manual drags (wide) & tab/order changes.
   useEffect(() => {
     lastObservedByPaneRef.current = new Map();
+    tabReadyAtRef.current = new Map();
+    cancelScrollRef.current?.();
+    cancelScrollRef.current = null;
     if (!workspaceLayout || !workspaceId || !workspaceKey) return;
 
     let handle: PluginWorkspaceLayout;
@@ -577,6 +593,8 @@ export function useWorkspaceTabSync(input: {
     });
 
     return () => {
+      cancelScrollRef.current?.();
+      cancelScrollRef.current = null;
       unsubscribeLayout();
       unsubscribeReorderer();
     };
@@ -587,8 +605,14 @@ export function useWorkspaceTabSync(input: {
   useEffect(() => {
     if (!workspaceLayout || !workspaceId || syncedItemOrder.length <= 1) return;
 
-    let cancelScroll: (() => void) | null = null;
+    let cancelDeferredSync: (() => void) | null = null;
     let verifyTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const triggerScrollIntoView = () => {
+      if (compact) return;
+      cancelScrollRef.current?.();
+      cancelScrollRef.current = scheduleScrollActiveWorkspaceTabIntoView();
+    };
 
     const runSync = (): boolean => {
       let handle: PluginWorkspaceLayout;
@@ -632,21 +656,59 @@ export function useWorkspaceTabSync(input: {
       return movedAny;
     };
 
-    if (runSync() && !compact) {
-      cancelScroll = scheduleScrollActiveWorkspaceTabIntoView();
+    // On web/Electron, never reorder a brand-new tab in the same paint frame it mounts: Chromium
+    // swallows initial ResizeObserver callbacks if `insertBefore` moves a newly observed DOM node
+    // before its first paint, leaving Paseo's WorkspaceDesktopTabsRow waiting forever on label width.
+    // Timestamping each newly seen tab keeps consecutive renders from bypassing the settle interval.
+    let pendingMeasureWaitMs = 0;
+    try {
+      const now = Date.now();
+      const currentState = workspaceLayout(workspaceId).get();
+      const liveIds = new Set<string>();
+      for (const tab of currentState.tabs) {
+        liveIds.add(tab.id);
+        let readyAt = tabReadyAtRef.current.get(tab.id);
+        if (readyAt === undefined) {
+          readyAt = now + 65;
+          tabReadyAtRef.current.set(tab.id, readyAt);
+        }
+        const rem = readyAt - now;
+        if (rem > pendingMeasureWaitMs) pendingMeasureWaitMs = rem;
+      }
+      for (const prevId of [...tabReadyAtRef.current.keys()]) {
+        if (!liveIds.has(prevId)) tabReadyAtRef.current.delete(prevId);
+      }
+    } catch {
+      // Fall through to normal sync.
     }
 
-    // One-shot follow-up verify catches late pane mount / Paseo reconciliation right after new tab open.
-    verifyTimer = setTimeout(() => {
-      verifyTimer = null;
-      if (runSync() && !compact) {
-        cancelScroll?.();
-        cancelScroll = scheduleScrollActiveWorkspaceTabIntoView();
+    if (pendingMeasureWaitMs > 0 && Platform.OS === "web" && !compact) {
+      cancelDeferredSync = scheduleAfterBrowserPaint(() => {
+        cancelDeferredSync = null;
+        runSync();
+        triggerScrollIntoView();
+      }, Math.min(Math.max(pendingMeasureWaitMs, 24), 48));
+      verifyTimer = setTimeout(() => {
+        verifyTimer = null;
+        if (runSync()) {
+          triggerScrollIntoView();
+        }
+      }, 220);
+    } else {
+      if (runSync()) {
+        triggerScrollIntoView();
       }
-    }, 60);
+      // One-shot follow-up verify catches late pane mount / Paseo reconciliation right after new tab open.
+      verifyTimer = setTimeout(() => {
+        verifyTimer = null;
+        if (runSync()) {
+          triggerScrollIntoView();
+        }
+      }, 80);
+    }
 
     return () => {
-      cancelScroll?.();
+      cancelDeferredSync?.();
       if (verifyTimer !== null) clearTimeout(verifyTimer);
     };
     // `syncedSignature` captures every order change; `layoutTick` fires when tabs open/close.

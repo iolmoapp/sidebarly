@@ -1,4 +1,5 @@
 import { createElement, isValidElement, type ReactElement } from "react";
+import { Platform } from "react-native";
 import * as jsxRuntimeNs from "react/jsx-runtime";
 import {
   MobileNativeTabRowWrapper,
@@ -21,7 +22,12 @@ interface MutableJsxRuntime {
 }
 
 interface WorkspaceLauncherLike {
-  launch(selection: { kind: "agent" | "browser" }, destination: { kind: "open" }): void;
+  launch(
+    selection:
+      | { kind: "agent" | "browser" }
+      | { kind: "target"; target: { kind: "draft"; draftId: string } },
+    destination: { kind: "open"; paneId?: string },
+  ): void;
   showBrowser: boolean;
   terminalDisabled: boolean;
 }
@@ -33,6 +39,7 @@ type DesktopTabRowReorderer = (tabs: readonly { readonly tabId: string }[]) => v
 interface PendingLaunch {
   readonly wsKey: string;
   readonly kind: WorkspaceNewTabKind;
+  readonly paneId?: string;
   readonly expiresAt: number;
   readonly onClaimed?: () => void;
 }
@@ -43,7 +50,13 @@ interface LauncherHubState {
   readonly paneReorderersByWsKey: Map<string, PaneTabReorderer>;
   readonly desktopRowReorderersByPaneKey: Map<string, DesktopTabRowReorderer>;
   readonly focusedPaneIdByWsKey: Map<string, string>;
+  readonly mainPaneIdByWsKey: Map<string, string>;
+  readonly draftIdByTabIdByWsKey: Map<string, Map<string, string>>;
+  readonly tabIdByDraftIdByWsKey: Map<string, Map<string, string>>;
+  readonly observedWorkspaceKeyById: Map<string, string>;
   readonly reordererReadyListeners: Set<(wsKey: string) => void>;
+  readonly launcherReadyListeners: Set<(wsKey: string) => void>;
+  readonly workspaceObservedListeners: Set<(workspaceId: string, internalWsKey: string) => void>;
   lastLauncher: WorkspaceLauncherLike | null;
   pending: PendingLaunch | null;
   pendingTimer: ReturnType<typeof setTimeout> | null;
@@ -63,15 +76,41 @@ const MAX_TRACKED_WORKSPACES = 64;
 
 function getLauncherHub(): LauncherHubState {
   const g = globalThis as Record<symbol, unknown>;
-  const existing = g[HUB_STATE_KEY] as LauncherHubState | undefined;
-  if (existing) return existing;
+  const existing = g[HUB_STATE_KEY] as Partial<LauncherHubState> | undefined;
+  if (existing) {
+    // Preserve captured handlers across plugin reloads while lazily adding any newer hub maps.
+    const mutable = existing as Record<string, unknown>;
+    if (!mutable.mainPaneIdByWsKey) mutable.mainPaneIdByWsKey = new Map<string, string>();
+    if (!mutable.draftIdByTabIdByWsKey) {
+      mutable.draftIdByTabIdByWsKey = new Map<string, Map<string, string>>();
+    }
+    if (!mutable.tabIdByDraftIdByWsKey) {
+      mutable.tabIdByDraftIdByWsKey = new Map<string, Map<string, string>>();
+    }
+    if (!mutable.observedWorkspaceKeyById) {
+      mutable.observedWorkspaceKeyById = new Map<string, string>();
+    }
+    if (!mutable.launcherReadyListeners) {
+      mutable.launcherReadyListeners = new Set<(wsKey: string) => void>();
+    }
+    if (!mutable.workspaceObservedListeners) {
+      mutable.workspaceObservedListeners = new Set<(workspaceId: string, internalWsKey: string) => void>();
+    }
+    return existing as LauncherHubState;
+  }
   const created: LauncherHubState = {
     launchersByWsKey: new Map(),
     draftOpenersByWsKey: new Map(),
     paneReorderersByWsKey: new Map(),
     desktopRowReorderersByPaneKey: new Map(),
     focusedPaneIdByWsKey: new Map(),
+    mainPaneIdByWsKey: new Map(),
+    draftIdByTabIdByWsKey: new Map(),
+    tabIdByDraftIdByWsKey: new Map(),
+    observedWorkspaceKeyById: new Map(),
     reordererReadyListeners: new Set(),
+    launcherReadyListeners: new Set(),
+    workspaceObservedListeners: new Set(),
     lastLauncher: null,
     pending: null,
     pendingTimer: null,
@@ -203,6 +242,148 @@ export function subscribeWorkspacePaneReorderer(
   };
 }
 
+function extractWorkspaceIdFromInternalKey(internalWsKey: string): string | null {
+  const colonIdx = internalWsKey.indexOf(":");
+  if (colonIdx <= 0 || colonIdx >= internalWsKey.length - 1) return null;
+  return internalWsKey.slice(colonIdx + 1);
+}
+
+function resolveTrackedInternalKey(hub: LauncherHubState, wsKeyOrId: string): string {
+  const normalized = toInternalWorkspaceKey(wsKeyOrId);
+  if (
+    hub.launchersByWsKey.has(normalized) ||
+    hub.draftIdByTabIdByWsKey.has(normalized) ||
+    hub.mainPaneIdByWsKey.has(normalized)
+  ) {
+    return normalized;
+  }
+  const byId = hub.observedWorkspaceKeyById.get(wsKeyOrId);
+  if (byId) return byId;
+  const suffix = `:${wsKeyOrId}`;
+  for (const key of hub.launchersByWsKey.keys()) {
+    if (key.endsWith(suffix)) return key;
+  }
+  for (const key of hub.draftIdByTabIdByWsKey.keys()) {
+    if (key.endsWith(suffix)) return key;
+  }
+  return normalized;
+}
+
+function recordObservedWorkspaceKey(hub: LauncherHubState, internalWsKey: string): void {
+  const workspaceId = extractWorkspaceIdFromInternalKey(internalWsKey);
+  if (!workspaceId) return;
+  const prev = hub.observedWorkspaceKeyById.get(workspaceId);
+  if (prev === internalWsKey) return;
+  setBounded(hub.observedWorkspaceKeyById, workspaceId, internalWsKey);
+  if (hub.workspaceObservedListeners.size === 0) return;
+  setTimeout(() => {
+    for (const listener of hub.workspaceObservedListeners) {
+      try {
+        listener(workspaceId, internalWsKey);
+      } catch {
+        // Ignore subscriber errors.
+      }
+    }
+  }, 0);
+}
+
+/**
+ * Fires when Paseo renders any workspace on this client (exposes workspaceId + internal `${serverId}:${workspaceId}` key).
+ */
+export function subscribeObservedWorkspaces(
+  onObserved: (workspaceId: string, internalWsKey: string) => void,
+): () => void {
+  const hub = getLauncherHub();
+  hub.workspaceObservedListeners.add(onObserved);
+  return () => {
+    hub.workspaceObservedListeners.delete(onObserved);
+  };
+}
+
+export function listObservedWorkspaces(): ReadonlyMap<string, string> {
+  return new Map(getLauncherHub().observedWorkspaceKeyById);
+}
+
+function notifyLauncherReady(hub: LauncherHubState, wsKey: string): void {
+  if (hub.launcherReadyListeners.size === 0) return;
+  setTimeout(() => {
+    for (const listener of hub.launcherReadyListeners) {
+      try {
+        listener(wsKey);
+      } catch {
+        // Ignore subscriber errors.
+      }
+    }
+  }, 0);
+}
+
+/**
+ * Fires when Paseo's native workspace launcher becomes available for any workspace (used to replay
+ * remote draft opens synced from another device once a non-mounted workspace opens).
+ */
+export function subscribeWorkspaceLauncherReady(
+  onReady: (internalWsKey: string) => void,
+): () => void {
+  const hub = getLauncherHub();
+  hub.launcherReadyListeners.add(onReady);
+  return () => {
+    hub.launcherReadyListeners.delete(onReady);
+  };
+}
+
+function recordObservedDraftTabs(wsKey: string, rawTabs: readonly unknown[]): void {
+  const hub = getLauncherHub();
+  let byTab = hub.draftIdByTabIdByWsKey.get(wsKey);
+  let byDraft = hub.tabIdByDraftIdByWsKey.get(wsKey);
+  if (!byTab) {
+    byTab = new Map();
+    setBounded(hub.draftIdByTabIdByWsKey, wsKey, byTab);
+  }
+  if (!byDraft) {
+    byDraft = new Map();
+    setBounded(hub.tabIdByDraftIdByWsKey, wsKey, byDraft);
+  }
+
+  const seenTabs = new Set<string>();
+  for (const raw of rawTabs) {
+    const rec = asRecord(raw);
+    if (!rec) continue;
+    const tabId = typeof rec.tabId === "string" ? rec.tabId : null;
+    const target = asRecord(rec.target);
+    if (!tabId || !target || target.kind !== "draft") continue;
+    const draftId = typeof target.draftId === "string" && target.draftId ? target.draftId : tabId;
+    seenTabs.add(tabId);
+    byTab.set(tabId, draftId);
+    byDraft.set(draftId, tabId);
+  }
+  for (const [tabId, draftId] of [...byTab.entries()]) {
+    if (!seenTabs.has(tabId)) {
+      byTab.delete(tabId);
+      if (byDraft.get(draftId) === tabId) byDraft.delete(draftId);
+    }
+  }
+}
+
+export function getDraftIdForTabId(wsKeyOrId: string, tabId: string): string {
+  const hub = getLauncherHub();
+  const resolved = resolveTrackedInternalKey(hub, wsKeyOrId);
+  return (
+    hub.draftIdByTabIdByWsKey.get(resolved)?.get(tabId) ??
+    hub.draftIdByTabIdByWsKey.get(wsKeyOrId)?.get(tabId) ??
+    tabId
+  );
+}
+
+export function getTabIdForDraftId(wsKeyOrId: string, draftId: string): string | null {
+  const hub = getLauncherHub();
+  const resolved = resolveTrackedInternalKey(hub, wsKeyOrId);
+  return (
+    hub.tabIdByDraftIdByWsKey.get(resolved)?.get(draftId) ??
+    hub.tabIdByDraftIdByWsKey.get(wsKeyOrId)?.get(draftId) ??
+    null
+  );
+}
+
 /**
  * Atomically reorders a workspace pane's tabs via Paseo's native `reorderTabsInPane` command
  * observed from WorkspaceTabDragScope / WorkspaceDesktopTabsRow. Avoids bouncing tabs through
@@ -215,11 +396,14 @@ export function tryReorderWorkspacePaneTabs(
 ): boolean {
   const hub = getLauncherHub();
   const normalizedKey = toInternalWorkspaceKey(wsKey);
+  // Keep explicit paneId (including Paseo's real DEFAULT_PANE_ID === "main") instead of letting
+  // a focused Explorer or split pane hijack main-pane reordering.
   const resolvedPaneId =
-    (paneId && paneId !== "main" ? paneId : "") ||
+    paneId ||
+    hub.mainPaneIdByWsKey.get(normalizedKey) ||
     hub.focusedPaneIdByWsKey.get(normalizedKey) ||
     hub.focusedPaneIdByWsKey.get(wsKey) ||
-    paneId;
+    "";
   const paneReorder =
     hub.paneReorderersByWsKey.get(normalizedKey) ?? hub.paneReorderersByWsKey.get(wsKey);
   if (paneReorder && resolvedPaneId) {
@@ -245,33 +429,84 @@ export function tryReorderWorkspacePaneTabs(
 }
 
 /**
+ * Opens a `paseo/draft` tab with an exact shared `draftId` (used for instant cross-device draft sync).
+ */
+export function tryLaunchWorkspaceDraftWithId(
+  wsKeyOrId: string,
+  draftId: string,
+  options?: { readonly paneId?: string },
+): boolean {
+  const hub = getLauncherHub();
+  const resolved = resolveTrackedInternalKey(hub, wsKeyOrId);
+  const launcher = hub.launchersByWsKey.get(resolved) ?? hub.launchersByWsKey.get(wsKeyOrId);
+  if (!launcher) return false;
+  const targetPaneId =
+    options?.paneId ||
+    hub.mainPaneIdByWsKey.get(resolved) ||
+    hub.mainPaneIdByWsKey.get(wsKeyOrId) ||
+    undefined;
+  try {
+    launcher.launch(
+      { kind: "target", target: { kind: "draft", draftId } },
+      { kind: "open", ...(targetPaneId ? { paneId: targetPaneId } : {}) },
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Invokes Paseo's native draft Agent or Browser tab opener for a workspace on Desktop, Web, iOS, and Android.
  */
 export function tryLaunchWorkspaceNewTab(
   wsKey: string,
   kind: WorkspaceNewTabKind,
-  options?: { readonly allowActiveFallback?: boolean },
+  options?: { readonly allowActiveFallback?: boolean; readonly paneId?: string },
 ): boolean {
   const hub = getLauncherHub();
   const normalizedKey = toInternalWorkspaceKey(wsKey);
+  const targetPaneId =
+    options?.paneId ||
+    hub.mainPaneIdByWsKey.get(normalizedKey) ||
+    hub.mainPaneIdByWsKey.get(wsKey) ||
+    undefined;
+
   if (kind === "agent") {
+    const launcher =
+      hub.launchersByWsKey.get(normalizedKey) ??
+      hub.launchersByWsKey.get(wsKey) ??
+      (options?.allowActiveFallback ? hub.lastLauncher : null);
     const opener =
       hub.draftOpenersByWsKey.get(normalizedKey) ?? hub.draftOpenersByWsKey.get(wsKey);
+
+    // On desktop web, match Paseo's top-bar + button path (`launcher.launch` -> `v.tabs.create`)
+    // with an explicit main paneId so Explorer focus never hijacks the new tab.
+    if (Platform.OS === "web" && !isTouchDevice() && launcher) {
+      try {
+        launcher.launch(
+          { kind: "agent" },
+          { kind: "open", ...(targetPaneId ? { paneId: targetPaneId } : {}) },
+        );
+        return true;
+      } catch {
+        // Fall through to opener below.
+      }
+    }
     if (opener) {
       try {
-        opener({});
+        opener(targetPaneId ? { paneId: targetPaneId } : {});
         return true;
       } catch {
         // Fall through to launcher.launch below.
       }
     }
-    const launcher =
-      hub.launchersByWsKey.get(normalizedKey) ??
-      hub.launchersByWsKey.get(wsKey) ??
-      (options?.allowActiveFallback ? hub.lastLauncher : null);
     if (launcher) {
       try {
-        launcher.launch({ kind: "agent" }, { kind: "open" });
+        launcher.launch(
+          { kind: "agent" },
+          { kind: "open", ...(targetPaneId ? { paneId: targetPaneId } : {}) },
+        );
         return true;
       } catch {
         return false;
@@ -286,7 +521,10 @@ export function tryLaunchWorkspaceNewTab(
     (options?.allowActiveFallback ? hub.lastLauncher : null);
   if (!launcher || !launcher.showBrowser) return false;
   try {
-    launcher.launch({ kind: "browser" }, { kind: "open" });
+    launcher.launch(
+      { kind: "browser" },
+      { kind: "open", ...(targetPaneId ? { paneId: targetPaneId } : {}) },
+    );
     return true;
   } catch {
     return false;
@@ -320,12 +558,14 @@ export function queueWorkspaceNewTabLaunch(
   kind: WorkspaceNewTabKind,
   onClaimed?: () => void,
   ttlMs = 5000,
+  paneId?: string,
 ): void {
   clearPendingWorkspaceNewTabLaunch();
   const hub = getLauncherHub();
   hub.pending = {
     wsKey: toInternalWorkspaceKey(wsKey),
     kind,
+    paneId,
     expiresAt: Date.now() + ttlMs,
     onClaimed,
   };
@@ -347,7 +587,10 @@ function flushPendingIfMatched(hub: LauncherHubState, wsKey: string): void {
   // Defer past the active React render so Zustand store writes never run during render.
   hub.pendingTimer = setTimeout(() => {
     hub.pendingTimer = null;
-    tryLaunchWorkspaceNewTab(pending.wsKey, pending.kind, { allowActiveFallback: false });
+    tryLaunchWorkspaceNewTab(pending.wsKey, pending.kind, {
+      allowActiveFallback: false,
+      ...(pending.paneId ? { paneId: pending.paneId } : {}),
+    });
   }, 50);
 }
 
@@ -360,11 +603,14 @@ function observePaseoWorkspaceProps(hub: LauncherHubState, props: Record<string,
   ) {
     const wsKey = extractWorkspaceKey(props.workspace);
     if (wsKey) {
+      recordObservedWorkspaceKey(hub, wsKey);
       setBounded(hub.draftOpenersByWsKey, wsKey, props.onCreateDraftTab as DraftTabOpener);
       if (Array.isArray(props.tabs)) {
         const rawPaneId = typeof props.paneId === "string" ? props.paneId : "";
-        const resolvedPaneId = rawPaneId || hub.focusedPaneIdByWsKey.get(wsKey) || "";
+        const resolvedPaneId =
+          rawPaneId || hub.mainPaneIdByWsKey.get(wsKey) || hub.focusedPaneIdByWsKey.get(wsKey) || "";
         recordMobileSwitcherTabs(wsKey, resolvedPaneId, props.tabs);
+        recordObservedDraftTabs(wsKey, props.tabs);
       }
       flushPendingIfMatched(hub, wsKey);
     }
@@ -377,19 +623,26 @@ function observePaseoWorkspaceProps(hub: LauncherHubState, props: Record<string,
     Array.isArray(props.tabIds) &&
     isWorkspaceLauncher(props.launcher)
   ) {
+    recordObservedWorkspaceKey(hub, props.workspaceKey);
+    const hadLauncher = hub.launchersByWsKey.has(props.workspaceKey);
     setBounded(hub.launchersByWsKey, props.workspaceKey, props.launcher);
     hub.lastLauncher = props.launcher;
     flushPendingIfMatched(hub, props.workspaceKey);
+    if (!hadLauncher) notifyLauncherReady(hub, props.workspaceKey);
     return;
   }
 
-  // 3. WorkspaceTabDragScope: carries atomic onReorderTabsInPane(paneId, tabIds) + layout.focusedPaneId.
+  // 3. WorkspaceTabDragScope: carries atomic onReorderTabsInPane(paneId, tabIds), layout, and uiTabs.
   if (typeof props.onReorderTabsInPane === "function" && props.workspace) {
     const wsKey = extractWorkspaceKey(props.workspace);
     if (wsKey) {
+      recordObservedWorkspaceKey(hub, wsKey);
       const layoutObj = asRecord(props.layout);
       if (layoutObj && typeof layoutObj.focusedPaneId === "string" && layoutObj.focusedPaneId) {
         setBounded(hub.focusedPaneIdByWsKey, wsKey, layoutObj.focusedPaneId);
+      }
+      if (Array.isArray(props.uiTabs)) {
+        recordObservedDraftTabs(wsKey, props.uiTabs);
       }
       const wasTracked = hub.paneReorderersByWsKey.has(wsKey);
       setBounded(hub.paneReorderersByWsKey, wsKey, props.onReorderTabsInPane as PaneTabReorderer);
@@ -397,7 +650,7 @@ function observePaseoWorkspaceProps(hub: LauncherHubState, props: Record<string,
     }
   }
 
-  // 4. WorkspaceDesktopTabsRow: carries pane-scoped onReorderTabs(tabs) fallback.
+  // 4. WorkspaceDesktopTabsRow: carries pane-scoped onReorderTabs(tabs) fallback + main paneId.
   if (
     typeof props.onReorderTabs === "function" &&
     typeof props.paneId === "string" &&
@@ -406,6 +659,10 @@ function observePaseoWorkspaceProps(hub: LauncherHubState, props: Record<string,
   ) {
     const wsKey = extractWorkspaceKey(props.workspace);
     if (wsKey) {
+      recordObservedWorkspaceKey(hub, wsKey);
+      if (props.host !== "explorer") {
+        setBounded(hub.mainPaneIdByWsKey, wsKey, props.paneId);
+      }
       const compositeKey = `${wsKey}\u0000${props.paneId}`;
       const wasTracked = hub.desktopRowReorderersByPaneKey.has(compositeKey);
       setBounded(

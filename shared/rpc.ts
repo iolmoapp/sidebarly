@@ -236,11 +236,44 @@ export const launchTerminalRpc = defineRpc({
   }),
 });
 
+export const draftSyncEventSchema = z.object({
+  originClientId: z.string(),
+  workspaceId: z.string(),
+  action: z.enum(["open", "close"]),
+  draftId: z.string().min(1),
+  title: z.string().optional(),
+});
+
+export type DraftSyncEvent = z.infer<typeof draftSyncEventSchema>;
+
+export const agentSyncEventSchema = z.object({
+  action: z.enum(["added", "removed"]),
+  workspaceId: z.string(),
+  agentId: z.string().min(1),
+  isSubagent: z.boolean().optional(),
+});
+
+export type AgentSyncEvent = z.infer<typeof agentSyncEventSchema>;
+
+export const syncDraftTabRpc = defineRpc({
+  name: "sidebarly.draft.sync",
+  input: z.object({
+    clientId: z.string().min(1),
+    workspaceId: z.string().min(1),
+    action: z.enum(["open", "close"]),
+    draftId: z.string().min(1),
+    title: z.string().optional(),
+  }),
+  output: z.object({ ok: z.literal(true) }),
+});
+
 export const archivedChangedSub = defineSubscription({
   name: "sidebarly.archived.changed",
   input: z.object({}),
   event: z.object({
     rev: z.number(),
     promptUpdates: z.record(z.string(), z.string()).optional(),
+    draftEvent: draftSyncEventSchema.optional(),
+    agentEvent: agentSyncEventSchema.optional(),
   }),
 });

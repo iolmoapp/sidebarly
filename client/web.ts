@@ -386,6 +386,65 @@ export function scrollActiveWorkspaceTabIntoView(): void {
 }
 
 /**
+ * Defers a callback past two animation frames plus a short settle window on web so Chromium/Blink
+ * delivers initial `ResizeObserver` callbacks for newly mounted measurement nodes before React
+ * reorders their DOM siblings (`insertBefore` before first paint drops initial ResizeObserver entries).
+ * Runs synchronously on native platforms.
+ */
+export function scheduleAfterBrowserPaint(cb: () => void, settleMs = 24): () => void {
+  if (Platform.OS !== "web" || typeof window === "undefined") {
+    cb();
+    return () => {};
+  }
+  let cancelled = false;
+  let raf1: number | null = null;
+  let raf2: number | null = null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  const fire = () => {
+    if (!cancelled) cb();
+  };
+
+  if (typeof window.requestAnimationFrame === "function") {
+    raf1 = window.requestAnimationFrame(() => {
+      raf1 = null;
+      if (cancelled) return;
+      if (typeof window.requestAnimationFrame === "function") {
+        raf2 = window.requestAnimationFrame(() => {
+          raf2 = null;
+          if (cancelled) return;
+          timer = setTimeout(() => {
+            timer = null;
+            fire();
+          }, settleMs);
+        });
+      } else {
+        timer = setTimeout(() => {
+          timer = null;
+          fire();
+        }, settleMs);
+      }
+    });
+  } else {
+    timer = setTimeout(() => {
+      timer = null;
+      fire();
+    }, settleMs + 32);
+  }
+
+  return () => {
+    cancelled = true;
+    if (raf1 !== null && typeof window.cancelAnimationFrame === "function") {
+      window.cancelAnimationFrame(raf1);
+    }
+    if (raf2 !== null && typeof window.cancelAnimationFrame === "function") {
+      window.cancelAnimationFrame(raf2);
+    }
+    if (timer !== null) clearTimeout(timer);
+  };
+}
+
+/**
  * Runs `scrollActiveWorkspaceTabIntoView` across the next frames so both immediate tab reorders
  * and brand-new tabs awaiting Paseo's ResizeObserver label measurement snap cleanly into view.
  */
@@ -395,7 +454,7 @@ export function scheduleScrollActiveWorkspaceTabIntoView(): () => void {
   }
   let raf1: number | null = null;
   let raf2: number | null = null;
-  let timer: ReturnType<typeof setTimeout> | null = null;
+  const timers: ReturnType<typeof setTimeout>[] = [];
 
   if (typeof window.requestAnimationFrame === "function") {
     raf1 = window.requestAnimationFrame(() => {
@@ -412,10 +471,9 @@ export function scheduleScrollActiveWorkspaceTabIntoView(): () => void {
     scrollActiveWorkspaceTabIntoView();
   }
 
-  timer = setTimeout(() => {
-    timer = null;
-    scrollActiveWorkspaceTabIntoView();
-  }, 120);
+  for (const delay of [80, 180, 350]) {
+    timers.push(setTimeout(() => scrollActiveWorkspaceTabIntoView(), delay));
+  }
 
   return () => {
     if (raf1 !== null && typeof window.cancelAnimationFrame === "function") {
@@ -424,7 +482,7 @@ export function scheduleScrollActiveWorkspaceTabIntoView(): () => void {
     if (raf2 !== null && typeof window.cancelAnimationFrame === "function") {
       window.cancelAnimationFrame(raf2);
     }
-    if (timer !== null) clearTimeout(timer);
+    for (const t of timers) clearTimeout(t);
   };
 }
 
