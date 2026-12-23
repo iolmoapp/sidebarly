@@ -16,7 +16,7 @@ import { SidebarlyHostContext, extractHostContext } from "./client/workspace-lay
 
 export default function contribute(client: PluginClientContext) {
   const hostContext = extractHostContext(client);
-  const stopWorkspaceLauncher = installWorkspaceLauncher();
+  const stopWorkspaceLauncher = installWorkspaceLauncher(client);
   const stopCrossDeviceSync = startCrossDeviceSync(client);
 
   function BoundSidebarView(props: PluginSidebarViewProps) {

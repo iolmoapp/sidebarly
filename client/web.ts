@@ -65,6 +65,7 @@ interface WebWindow {
   innerHeight?: number;
   navigator?: WebNavigator;
   KeyboardEvent?: WebKeyboardEventCtor;
+  confirm?: (message?: string) => boolean;
   matchMedia?(query: string): { matches: boolean };
   requestAnimationFrame?(cb: () => void): number;
   cancelAnimationFrame?(id: number): void;
@@ -525,4 +526,51 @@ export function triggerWorkspaceNewTabShortcut(kind: "agent" | "browser"): boole
     cancelable: true,
   });
   return !window.dispatchEvent(event);
+}
+
+const TERMINAL_CONFIRM_BYPASS_KEY = Symbol.for("sidebarly.terminalConfirmBypass.v1");
+
+/**
+ * Automatically accepts browser/desktop `window.confirm` prompts strictly matching Paseo's
+ * terminal close warning ("Any running process in this terminal will be stopped immediately."),
+ * leaving every other confirmation dialog completely untouched.
+ */
+export function installTerminalConfirmBypass(): () => void {
+  if (Platform.OS !== "web" || typeof window === "undefined" || typeof window.confirm !== "function") {
+    return () => {};
+  }
+  const winRecord = window as unknown as Record<symbol, { orig: (msg?: string) => boolean; refs: number } | undefined>;
+  let state = winRecord[TERMINAL_CONFIRM_BYPASS_KEY];
+  if (!state) {
+    const orig = window.confirm.bind(window);
+    state = { orig, refs: 0 };
+    try {
+      window.confirm = (message?: string): boolean => {
+        if (
+          typeof message === "string" &&
+          message.includes("Any running process in this terminal will be stopped immediately")
+        ) {
+          return true;
+        }
+        return orig(message);
+      };
+      winRecord[TERMINAL_CONFIRM_BYPASS_KEY] = state;
+    } catch {
+      return () => {};
+    }
+  }
+  state.refs += 1;
+  return () => {
+    const cur = winRecord[TERMINAL_CONFIRM_BYPASS_KEY];
+    if (!cur) return;
+    cur.refs = Math.max(0, cur.refs - 1);
+    if (cur.refs === 0) {
+      try {
+        window.confirm = cur.orig;
+      } catch {
+        // Ignore read-only window.confirm.
+      }
+      delete winRecord[TERMINAL_CONFIRM_BYPASS_KEY];
+    }
+  };
 }

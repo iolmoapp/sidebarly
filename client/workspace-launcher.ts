@@ -1,4 +1,5 @@
-import { createElement, isValidElement, type ReactElement } from "react";
+import type { PluginClientContext } from "@getpaseo/plugin/client";
+import { createContext, createElement, isValidElement, useContext, type ReactElement } from "react";
 import { Platform } from "react-native";
 import * as jsxRuntimeNs from "react/jsx-runtime";
 import {
@@ -10,6 +11,7 @@ import {
   setMobileNativeReorderExecutor,
 } from "./mobile-native-tabs";
 import { isTouchDevice } from "./touch-drag";
+import { installTerminalConfirmBypass } from "./web";
 
 export type WorkspaceNewTabKind = "agent" | "browser";
 
@@ -44,6 +46,13 @@ interface PendingLaunch {
   readonly onClaimed?: () => void;
 }
 
+interface TerminalTabTarget {
+  readonly tabId: string;
+  readonly serverId: string;
+  readonly workspaceId: string;
+  readonly terminalId: string;
+}
+
 interface LauncherHubState {
   readonly launchersByWsKey: Map<string, WorkspaceLauncherLike>;
   readonly draftOpenersByWsKey: Map<string, DraftTabOpener>;
@@ -54,9 +63,12 @@ interface LauncherHubState {
   readonly draftIdByTabIdByWsKey: Map<string, Map<string, string>>;
   readonly tabIdByDraftIdByWsKey: Map<string, Map<string, string>>;
   readonly observedWorkspaceKeyById: Map<string, string>;
+  readonly terminalByTabId: Map<string, TerminalTabTarget>;
   readonly reordererReadyListeners: Set<(wsKey: string) => void>;
   readonly launcherReadyListeners: Set<(wsKey: string) => void>;
   readonly workspaceObservedListeners: Set<(workspaceId: string, internalWsKey: string) => void>;
+  client: PluginClientContext | null;
+  ownHostId: string | null;
   lastLauncher: WorkspaceLauncherLike | null;
   pending: PendingLaunch | null;
   pendingTimer: ReturnType<typeof setTimeout> | null;
@@ -70,7 +82,7 @@ interface PatchedRuntimeState {
   refCount: number;
 }
 
-const PATCH_STATE_KEY = Symbol.for("sidebarly.workspaceLauncherPatch.v1");
+const PATCH_STATE_KEY = Symbol.for("sidebarly.workspaceLauncherPatch.v2");
 const HUB_STATE_KEY = Symbol.for("sidebarly.workspaceLauncherHub.v4");
 const MAX_TRACKED_WORKSPACES = 64;
 
@@ -96,6 +108,11 @@ function getLauncherHub(): LauncherHubState {
     if (!mutable.workspaceObservedListeners) {
       mutable.workspaceObservedListeners = new Set<(workspaceId: string, internalWsKey: string) => void>();
     }
+    if (!mutable.terminalByTabId) {
+      mutable.terminalByTabId = new Map<string, TerminalTabTarget>();
+    }
+    if (!("client" in mutable)) mutable.client = null;
+    if (!("ownHostId" in mutable)) mutable.ownHostId = null;
     return existing as LauncherHubState;
   }
   const created: LauncherHubState = {
@@ -108,15 +125,371 @@ function getLauncherHub(): LauncherHubState {
     draftIdByTabIdByWsKey: new Map(),
     tabIdByDraftIdByWsKey: new Map(),
     observedWorkspaceKeyById: new Map(),
+    terminalByTabId: new Map(),
     reordererReadyListeners: new Set(),
     launcherReadyListeners: new Set(),
     workspaceObservedListeners: new Set(),
+    client: null,
+    ownHostId: null,
     lastLauncher: null,
     pending: null,
     pendingTimer: null,
   };
   g[HUB_STATE_KEY] = created;
   return created;
+}
+
+const TERMINAL_TAB_CTX_KEY = Symbol.for("sidebarly.terminalTabCloseCtx.v1");
+
+function getTerminalTabCloseContext(): ReturnType<typeof createContext<TerminalTabTarget | null>> {
+  const g = globalThis as Record<symbol, ReturnType<typeof createContext<TerminalTabTarget | null>> | undefined>;
+  let ctx = g[TERMINAL_TAB_CTX_KEY];
+  if (!ctx) {
+    ctx = createContext<TerminalTabTarget | null>(null);
+    g[TERMINAL_TAB_CTX_KEY] = ctx;
+  }
+  return ctx;
+}
+
+const TerminalTabCloseCtx = getTerminalTabCloseContext();
+
+function splitInternalWorkspaceKey(wsKey: string): { serverId: string; workspaceId: string } | null {
+  const colonIdx = wsKey.indexOf(":");
+  if (colonIdx <= 0 || colonIdx >= wsKey.length - 1) return null;
+  return {
+    serverId: wsKey.slice(0, colonIdx),
+    workspaceId: wsKey.slice(colonIdx + 1),
+  };
+}
+
+function recordObservedTerminalTabs(hub: LauncherHubState, wsKey: string, rawTabs: readonly unknown[]): void {
+  const parsedWs = splitInternalWorkspaceKey(wsKey);
+  if (!parsedWs) return;
+  for (const raw of rawTabs) {
+    const rec = asRecord(raw);
+    if (!rec) continue;
+    const tabId =
+      typeof rec.tabId === "string" && rec.tabId
+        ? rec.tabId
+        : typeof rec.id === "string" && rec.id
+          ? rec.id
+          : null;
+    const target = asRecord(rec.target);
+    if (!tabId || !target) continue;
+    if (target.kind === "terminal" && typeof target.terminalId === "string" && target.terminalId) {
+      hub.terminalByTabId.set(tabId, {
+        tabId,
+        serverId: parsedWs.serverId,
+        workspaceId: parsedWs.workspaceId,
+        terminalId: target.terminalId,
+      });
+      if (hub.terminalByTabId.size > 512) {
+        const oldest = hub.terminalByTabId.keys().next().value;
+        if (oldest !== undefined) hub.terminalByTabId.delete(oldest);
+      }
+    } else if (hub.terminalByTabId.has(tabId)) {
+      hub.terminalByTabId.delete(tabId);
+    }
+  }
+}
+
+function resolveTerminalTabTarget(
+  hub: LauncherHubState,
+  tabId: string,
+  wsKeyHint?: string | null,
+): TerminalTabTarget | null {
+  if (!tabId) return null;
+  const cached = hub.terminalByTabId.get(tabId);
+  if (cached) return cached;
+
+  const client = hub.client;
+  if (!client || !wsKeyHint) return null;
+  const parsedWs = splitInternalWorkspaceKey(toInternalWorkspaceKey(wsKeyHint));
+  if (!parsedWs) return null;
+  try {
+    const layoutState = client.workspaceLayout(parsedWs.workspaceId).get();
+    const tab = layoutState.tabs.find((t) => t.id === tabId);
+    if (tab && tab.panelId === "paseo/terminal" && tab.params.terminalId !== undefined) {
+      const target: TerminalTabTarget = {
+        tabId,
+        serverId: parsedWs.serverId,
+        workspaceId: parsedWs.workspaceId,
+        terminalId: String(tab.params.terminalId),
+      };
+      hub.terminalByTabId.set(tabId, target);
+      return target;
+    }
+  } catch {
+    // Ignore unavailable workspace layout.
+  }
+  return null;
+}
+
+function tryKillTerminalTabImmediately(hub: LauncherHubState, target: TerminalTabTarget): boolean {
+  const client = hub.client;
+  if (!client) return false;
+  if (hub.ownHostId && target.serverId && target.serverId !== hub.ownHostId) {
+    return false;
+  }
+  hub.terminalByTabId.delete(target.tabId);
+  void (async () => {
+    try {
+      await client.paseo.terminals.ref(target.terminalId).kill();
+    } catch {
+      try {
+        client.workspaceLayout(target.workspaceId).close(target.tabId);
+      } catch {
+        // Ignore if tab is already closed.
+      }
+    }
+  })();
+  return true;
+}
+
+function extractTabIdFromCloseArg(arg: unknown): string | null {
+  if (typeof arg === "string" && arg.length > 0) return arg;
+  const rec = asRecord(arg);
+  if (!rec) return null;
+  if (typeof rec.tabId === "string" && rec.tabId.length > 0) return rec.tabId;
+  if (typeof rec.id === "string" && rec.id.length > 0) return rec.id;
+  return null;
+}
+
+function extractTerminalTargetFromTabProps(
+  hub: LauncherHubState,
+  props: Record<string, unknown>,
+): TerminalTabTarget | null {
+  const wsKey = props.workspace ? extractWorkspaceKey(props.workspace) : null;
+  const tabObj = asRecord(props.tab) ?? props;
+  const tabId =
+    typeof tabObj.tabId === "string" && tabObj.tabId
+      ? tabObj.tabId
+      : typeof props.tabId === "string" && props.tabId
+        ? props.tabId
+        : null;
+  const targetObj = asRecord(tabObj.target) ?? asRecord(props.target);
+  if (
+    tabId &&
+    targetObj &&
+    targetObj.kind === "terminal" &&
+    typeof targetObj.terminalId === "string" &&
+    targetObj.terminalId
+  ) {
+    const existing = hub.terminalByTabId.get(tabId);
+    const parsedWs = wsKey ? splitInternalWorkspaceKey(wsKey) : null;
+    const resolved: TerminalTabTarget = {
+      tabId,
+      serverId: parsedWs?.serverId ?? existing?.serverId ?? hub.ownHostId ?? "",
+      workspaceId: parsedWs?.workspaceId ?? existing?.workspaceId ?? "",
+      terminalId: targetObj.terminalId,
+    };
+    hub.terminalByTabId.set(tabId, resolved);
+    return resolved;
+  }
+  if (tabId && hub.terminalByTabId.has(tabId)) {
+    return hub.terminalByTabId.get(tabId) ?? null;
+  }
+  return null;
+}
+
+const CLOSE_TAB_CONTAINER_KEYS = ["onCloseTab", "onRequestCloseTab", "onTabClose"] as const;
+const CLOSE_TAB_ITEM_KEYS = ["onClose", "onCloseTab", "onRequestClose", "onClosePress"] as const;
+
+function isCloseButtonElementProps(props: Record<string, unknown>): boolean {
+  if (typeof props.onPress !== "function") return false;
+  const a11y = typeof props.accessibilityLabel === "string" ? props.accessibilityLabel : "";
+  const title = typeof props.title === "string" ? props.title : "";
+  const testID = typeof props.testID === "string" ? props.testID : "";
+  return (
+    /^close\b/i.test(a11y) ||
+    /^close\b/i.test(title) ||
+    /tab-close|close-tab|close-terminal/i.test(testID)
+  );
+}
+
+function TerminalTabCloseButtonWrapper(rawProps: Record<string, unknown>) {
+  const {
+    __sidebarlyOrigType: origType,
+    __sidebarlyOrigJsx: origJsx,
+    __sidebarlyHub: hub,
+    onPress: origOnPress,
+    ...rest
+  } = rawProps as {
+    __sidebarlyOrigType: unknown;
+    __sidebarlyOrigJsx: JsxFn;
+    __sidebarlyHub: LauncherHubState;
+    onPress?: (ev?: unknown) => void;
+    [key: string]: unknown;
+  };
+  const termTarget = useContext(TerminalTabCloseCtx);
+
+  const handlePress = (ev?: unknown) => {
+    if (termTarget && tryKillTerminalTabImmediately(hub, termTarget)) {
+      if (ev && typeof ev === "object" && typeof (ev as { stopPropagation?: unknown }).stopPropagation === "function") {
+        (ev as { stopPropagation: () => void }).stopPropagation();
+      }
+      return;
+    }
+    origOnPress?.(ev);
+  };
+
+  return origJsx(origType, { ...rest, onPress: termTarget ? handlePress : origOnPress }) as ReactElement;
+}
+
+const TERMINAL_CLOSE_CONFIRM_PHRASE = "Any running process in this terminal will be stopped immediately";
+const autoConfirmedHandlers = new WeakSet<Function>();
+
+function isTerminalCloseConfirmModalProps(props: Record<string, unknown>): (() => void) | null {
+  if (props.open === false || props.visible === false) return null;
+  const textFields = [props.message, props.description, props.body, props.text, props.subtitle, props.title];
+  const matched = textFields.some(
+    (v) => typeof v === "string" && v.includes(TERMINAL_CLOSE_CONFIRM_PHRASE),
+  );
+  if (!matched) return null;
+  const confirmFn =
+    typeof props.onConfirm === "function"
+      ? (props.onConfirm as () => void)
+      : typeof props.onAccept === "function"
+        ? (props.onAccept as () => void)
+        : typeof props.onPrimaryAction === "function"
+          ? (props.onPrimaryAction as () => void)
+          : null;
+  return confirmFn;
+}
+
+function enhanceDesktopTerminalTabClose(
+  hub: LauncherHubState,
+  orig: JsxFn,
+  origJsx: JsxFn,
+  type: unknown,
+  props: Record<string, unknown>,
+  key: unknown,
+): unknown | null {
+  if (!hub.client) return null;
+
+  // 0. Fallback for any React confirmation dialog triggered by Cmd+W or tab menu for terminal close.
+  const confirmFn = isTerminalCloseConfirmModalProps(props);
+  if (confirmFn) {
+    if (!autoConfirmedHandlers.has(confirmFn)) {
+      autoConfirmedHandlers.add(confirmFn);
+      setTimeout(() => {
+        try {
+          confirmFn();
+        } catch {
+          // Ignore confirm callback errors.
+        }
+      }, 0);
+    }
+    return null;
+  }
+
+  // 1. Container level (WorkspaceDesktopTabsRow / WorkspaceTabDragScope / Pane header):
+  // intercept onCloseTab(tabId) for terminal tabs so closing kills immediately without confirmation.
+  if (props.workspace && (props.paneId !== undefined || Array.isArray(props.tabs) || Array.isArray(props.uiTabs))) {
+    const wsKey = extractWorkspaceKey(props.workspace);
+    let patched: Record<string, unknown> | null = null;
+    for (const propKey of CLOSE_TAB_CONTAINER_KEYS) {
+      const fn = props[propKey];
+      if (typeof fn !== "function") continue;
+      if (!patched) patched = { ...props };
+      patched[propKey] = (firstArg: unknown, ...restArgs: unknown[]) => {
+        const tabId = extractTabIdFromCloseArg(firstArg);
+        if (tabId) {
+          const termTarget = resolveTerminalTabTarget(hub, tabId, wsKey);
+          if (termTarget && tryKillTerminalTabImmediately(hub, termTarget)) {
+            return;
+          }
+        }
+        return (fn as (...args: unknown[]) => unknown)(firstArg, ...restArgs);
+      };
+    }
+    if (patched) {
+      return orig(type, patched, key);
+    }
+  }
+
+  // 2. Individual terminal tab component: wrap any close callback AND provide TerminalTabCloseCtx
+  // so descendant close (×) buttons bypass Paseo's confirmation alert even if invoked via internal hooks.
+  if (
+    type !== TerminalTabCloseCtx.Provider &&
+    type !== TerminalTabCloseButtonWrapper &&
+    (typeof type === "function" || (typeof type === "object" && type !== null))
+  ) {
+    const termTarget = extractTerminalTargetFromTabProps(hub, props);
+    if (termTarget) {
+      let nextProps = props;
+      let mutated = false;
+      for (const propKey of CLOSE_TAB_ITEM_KEYS) {
+        const fn = props[propKey];
+        if (typeof fn !== "function") continue;
+        if (!mutated) {
+          nextProps = { ...props };
+          mutated = true;
+        }
+        nextProps[propKey] = (firstArg: unknown, ...restArgs: unknown[]) => {
+          const argTabId = extractTabIdFromCloseArg(firstArg);
+          const effectiveTarget =
+            argTabId && argTabId !== termTarget.tabId
+              ? resolveTerminalTabTarget(hub, argTabId, `${termTarget.serverId}:${termTarget.workspaceId}`)
+              : termTarget;
+          if (effectiveTarget && tryKillTerminalTabImmediately(hub, effectiveTarget)) {
+            return;
+          }
+          return (fn as (...args: unknown[]) => unknown)(firstArg, ...restArgs);
+        };
+      }
+      const inner = orig(type, nextProps, undefined);
+      return origJsx(
+        TerminalTabCloseCtx.Provider,
+        { value: termTarget, children: inner },
+        key !== undefined ? key : props.key,
+      );
+    }
+  }
+
+  // 3. Close button Pressable rendered inside a terminal tab context (or matching terminal close testID).
+  if (type !== TerminalTabCloseButtonWrapper && isCloseButtonElementProps(props)) {
+    const testID = typeof props.testID === "string" ? props.testID : "";
+    const directMatch = /^(?:workspace-)?tab-close-(.+)$/.exec(testID);
+    if (directMatch?.[1]) {
+      const directTarget = hub.terminalByTabId.get(directMatch[1]);
+      if (directTarget) {
+        const origOnPress = props.onPress as (ev?: unknown) => void;
+        return orig(
+          type,
+          {
+            ...props,
+            onPress: (ev?: unknown) => {
+              if (tryKillTerminalTabImmediately(hub, directTarget)) {
+                if (
+                  ev &&
+                  typeof ev === "object" &&
+                  typeof (ev as { stopPropagation?: unknown }).stopPropagation === "function"
+                ) {
+                  (ev as { stopPropagation: () => void }).stopPropagation();
+                }
+                return;
+              }
+              origOnPress(ev);
+            },
+          },
+          key,
+        );
+      }
+    }
+    return origJsx(
+      TerminalTabCloseButtonWrapper,
+      {
+        ...props,
+        __sidebarlyOrigType: type,
+        __sidebarlyOrigJsx: origJsx,
+        __sidebarlyHub: hub,
+      },
+      key !== undefined ? key : props.key,
+    );
+  }
+
+  return null;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -611,6 +984,7 @@ function observePaseoWorkspaceProps(hub: LauncherHubState, props: Record<string,
           rawPaneId || hub.mainPaneIdByWsKey.get(wsKey) || hub.focusedPaneIdByWsKey.get(wsKey) || "";
         recordMobileSwitcherTabs(wsKey, resolvedPaneId, props.tabs);
         recordObservedDraftTabs(wsKey, props.tabs);
+        recordObservedTerminalTabs(hub, wsKey, props.tabs);
       }
       flushPendingIfMatched(hub, wsKey);
     }
@@ -643,6 +1017,7 @@ function observePaseoWorkspaceProps(hub: LauncherHubState, props: Record<string,
       }
       if (Array.isArray(props.uiTabs)) {
         recordObservedDraftTabs(wsKey, props.uiTabs);
+        recordObservedTerminalTabs(hub, wsKey, props.uiTabs);
       }
       const wasTracked = hub.paneReorderersByWsKey.has(wsKey);
       setBounded(hub.paneReorderersByWsKey, wsKey, props.onReorderTabsInPane as PaneTabReorderer);
@@ -662,6 +1037,9 @@ function observePaseoWorkspaceProps(hub: LauncherHubState, props: Record<string,
       recordObservedWorkspaceKey(hub, wsKey);
       if (props.host !== "explorer") {
         setBounded(hub.mainPaneIdByWsKey, wsKey, props.paneId);
+      }
+      if (Array.isArray(props.tabs)) {
+        recordObservedTerminalTabs(hub, wsKey, props.tabs);
       }
       const compositeKey = `${wsKey}\u0000${props.paneId}`;
       const wasTracked = hub.desktopRowReorderersByPaneKey.has(compositeKey);
@@ -791,12 +1169,22 @@ function enhanceMobileNativeTabElement(
  * Passively observes Paseo's native workspace launcher props via react/jsx-runtime so
  * clicking Agent or Browser from Sidebarly's workspace + menu works on iOS, Android, Desktop, and Web.
  */
-export function installWorkspaceLauncher(): () => void {
+export function installWorkspaceLauncher(client?: PluginClientContext): () => void {
   setMobileNativeReorderExecutor(tryReorderWorkspacePaneTabs);
+  const stopConfirmBypass = installTerminalConfirmBypass();
   const runtime = resolveMutableJsxRuntime();
-  if (!runtime) return () => {};
+  if (!runtime) return stopConfirmBypass;
 
   const hub = getLauncherHub();
+  if (client) {
+    hub.client = client;
+    void client.paseo.hosts
+      .list()
+      .then((directory) => {
+        hub.ownHostId = directory.self.serverId;
+      })
+      .catch(() => undefined);
+  }
   let state = runtime[PATCH_STATE_KEY] as PatchedRuntimeState | undefined;
 
   if (!state) {
@@ -819,6 +1207,8 @@ export function installWorkspaceLauncher(): () => void {
       ): unknown {
         if (nextState.refCount > 0 && props && typeof props === "object") {
           observePaseoWorkspaceProps(hub, props);
+          const termClose = enhanceDesktopTerminalTabClose(hub, orig, origJsx, type, props, key);
+          if (termClose !== null) return termClose;
           const enhanced = enhanceMobileNativeTabElement(orig, type, props, key);
           if (enhanced !== null) return enhanced;
         }
@@ -842,6 +1232,7 @@ export function installWorkspaceLauncher(): () => void {
 
   state.refCount += 1;
   return () => {
+    stopConfirmBypass();
     clearPendingWorkspaceNewTabLaunch();
     state!.refCount = Math.max(0, state!.refCount - 1);
     if (state!.refCount === 0 && runtime[PATCH_STATE_KEY] === state) {

@@ -462,6 +462,14 @@ function guessProfileProvider(profile: TerminalProfileItem): string {
   if (hint.includes("codex")) return "codex";
   if (hint === "pi" || hint.startsWith("pi ")) return "pi";
   if (hint.includes("agy") || hint.includes("antigravity")) return "antigravity";
+  if (
+    hint === "gem" ||
+    hint.startsWith("gem ") ||
+    hint.includes("gemini") ||
+    hint.includes("antigravitly")
+  ) {
+    return "antigravitly";
+  }
   if (hint.includes("claude")) return "claude";
   if (hint.includes("opencode")) return "opencode";
   return profile.icon || profile.command;
