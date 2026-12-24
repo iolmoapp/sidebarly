@@ -219,12 +219,26 @@ export interface SidebarDragVisualState {
 const DRAG_ACTIVATION_PX = 6;
 let lastHandledPointerDown: unknown = null;
 
-function findScopeItems(scope: string): { key: string; top: number; bottom: number; midY: number }[] {
+function findScopeItems(scope: string): {
+  key: string;
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+  midY: number;
+}[] {
   if (typeof document === "undefined" || typeof document.querySelectorAll !== "function") {
     return [];
   }
   const nodes = document.querySelectorAll("[data-sidebarly-drag-scope]");
-  const items: { key: string; top: number; bottom: number; midY: number }[] = [];
+  const items: {
+    key: string;
+    left: number;
+    right: number;
+    top: number;
+    bottom: number;
+    midY: number;
+  }[] = [];
   for (let i = 0; i < nodes.length; i += 1) {
     const el = nodes[i];
     if (!el || el.getAttribute?.("data-sidebarly-drag-scope") !== scope) continue;
@@ -233,6 +247,8 @@ function findScopeItems(scope: string): { key: string; top: number; bottom: numb
     if (!key || !rect || rect.height <= 0) continue;
     items.push({
       key,
+      left: rect.left,
+      right: rect.right,
       top: rect.top,
       bottom: rect.bottom,
       midY: (rect.top + rect.bottom) / 2,
@@ -301,10 +317,32 @@ export function webDragHandleProps(options: {
       let prevUserSelect: string | undefined;
       let prevCursor: string | undefined;
 
-      const updateDropTarget = (clientY: number) => {
+      const updateDropTarget = (clientX: number, clientY: number) => {
         const items = findScopeItems(options.scope);
         const dragIdx = items.findIndex((it) => it.key === options.itemKey);
         currentDragIdx = dragIdx;
+        // If dragged horizontally outside the sidebar (e.g. onto a chat composer to attach the tab),
+        // cancel sidebar reorder visuals and prevent spurious reordering on release.
+        let minLeft = Infinity;
+        let maxRight = -Infinity;
+        for (const it of items) {
+          if (it.left < minLeft) minLeft = it.left;
+          if (it.right > maxRight) maxRight = it.right;
+        }
+        const outsideSidebar =
+          items.length > 0 && (clientX > maxRight + 24 || clientX < minLeft - 24);
+        const attachlyDropping = Boolean(
+          document?.querySelector?.('[data-attachly-drop-active="true"]'),
+        );
+        if (outsideSidebar || attachlyDropping) {
+          currentInsertIdx = -1;
+          if (lastVisualKey !== "outside") {
+            lastVisualKey = "outside";
+            options.onVisualChange(null);
+          }
+          return;
+        }
+
         if (items.length < 2 || dragIdx < 0) {
           currentInsertIdx = -1;
           if (lastVisualKey !== "none") {
@@ -392,7 +430,7 @@ export function webDragHandleProps(options: {
           }
         }
         moveEv.preventDefault?.();
-        updateDropTarget(moveEv.clientY);
+        updateDropTarget(moveEv.clientX, moveEv.clientY);
       };
 
       const onUp = () => finish(true);
