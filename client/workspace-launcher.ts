@@ -515,6 +515,14 @@ const GEMINI_PROFILE_STAR_ICON = {
 } as const;
 
 function isUnresolvedGeminiProviderIconProps(props: Record<string, unknown>): boolean {
+  // Never hijack provider icons that already carry a host/server context (e.g. Paseo's Model Picker
+  // ModelProviderGlyph and composer trigger) — Paseo resolves their themed iconSvg directly.
+  if (
+    (typeof props.serverId === "string" && props.serverId.trim().length > 0) ||
+    (typeof props.hostId === "string" && props.hostId.trim().length > 0)
+  ) {
+    return false;
+  }
   const provider =
     typeof props.provider === "string"
       ? props.provider.trim().toLowerCase()
@@ -523,7 +531,7 @@ function isUnresolvedGeminiProviderIconProps(props: Record<string, unknown>): bo
         : "";
   if (provider !== "gemini" && provider !== "antigravitly" && provider !== "gem") return false;
   if (typeof props.size !== "number" || props.size <= 0 || props.size > 48) return false;
-  // Only match small provider-icon primitives (not full screens/rows carrying arbitrary props).
+  // Only match small hostless provider-icon primitives (e.g. Terminal profiles menu).
   for (const k of Object.keys(props)) {
     if (
       k !== "provider" &&
@@ -555,11 +563,15 @@ function enhanceDesktopTerminalTabClose(
   // 0a. Replace hostless Gemini / Antigravitly ProviderIcon fallbacks (e.g. Terminal profiles menu)
   // with the crisp solid monochrome Gemini 4-point star so Paseo never falls back to a generic robot.
   if (type !== Icon && isUnresolvedGeminiProviderIconProps(props)) {
+    const resolvedColor =
+      typeof props.color === "string" && props.color.trim().length > 0
+        ? props.color
+        : hub.sidebarThemeColors.foregroundMuted || "#a1a1aa";
     return createElement(Icon, {
       ...(key !== undefined ? { key: key as string | number } : {}),
       icon: GEMINI_PROFILE_STAR_ICON,
       size: props.size as number,
-      ...(typeof props.color === "string" ? { color: props.color } : {}),
+      color: resolvedColor,
     });
   }
 
