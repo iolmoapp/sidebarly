@@ -1,6 +1,6 @@
 {
   "name": "sidebarly",
-  "version": "1.4.13",
+  "version": "1.4.14",
   "private": true,
   "description": "True 3-level sidebar tree for Paseo (Projects → collapsible Workspaces → nested Sessions & Terminals) with synchronized top tabs, manual-move pins, full-text search, and a live Archived tree.",
   "license": "MIT",

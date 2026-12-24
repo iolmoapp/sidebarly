@@ -22,7 +22,11 @@ import {
   setMobileNativeReorderExecutor,
 } from "./mobile-native-tabs";
 import { isTouchDevice } from "./touch-drag";
-import { installTerminalConfirmBypass } from "./web";
+import {
+  installCompactUsageDomSync,
+  installTerminalConfirmBypass,
+  installTerminalTabCloseDomInterceptor,
+} from "./web";
 
 export type WorkspaceNewTabKind = "agent" | "browser";
 
@@ -92,9 +96,11 @@ interface LauncherHubState {
   readonly launcherReadyListeners: Set<(wsKey: string) => void>;
   readonly workspaceObservedListeners: Set<(workspaceId: string, internalWsKey: string) => void>;
   readonly themeListeners: Set<() => void>;
+  readonly openUsageListeners: Set<() => void>;
   terminalKillBridge: TerminalKillBridge | null;
   sidebarThemeColors: SidebarThemeColors;
   usageLabel: string;
+  lastOpenUsage: (() => void) | null;
   client: PluginClientContext | null;
   ownHostId: string | null;
   lastLauncher: WorkspaceLauncherLike | null;
@@ -152,9 +158,13 @@ function getLauncherHub(): LauncherHubState {
     if (!mutable.themeListeners) {
       mutable.themeListeners = new Set<() => void>();
     }
+    if (!mutable.openUsageListeners) {
+      mutable.openUsageListeners = new Set<() => void>();
+    }
     if (!("terminalKillBridge" in mutable)) mutable.terminalKillBridge = null;
     if (!mutable.sidebarThemeColors) mutable.sidebarThemeColors = DEFAULT_THEME_COLORS;
     if (typeof mutable.usageLabel !== "string" || !mutable.usageLabel) mutable.usageLabel = "Usage";
+    if (!("lastOpenUsage" in mutable)) mutable.lastOpenUsage = null;
     if (!("client" in mutable)) mutable.client = null;
     if (!("ownHostId" in mutable)) mutable.ownHostId = null;
     return existing as LauncherHubState;
@@ -176,9 +186,11 @@ function getLauncherHub(): LauncherHubState {
     launcherReadyListeners: new Set(),
     workspaceObservedListeners: new Set(),
     themeListeners: new Set(),
+    openUsageListeners: new Set(),
     terminalKillBridge: null,
     sidebarThemeColors: DEFAULT_THEME_COLORS,
     usageLabel: "Usage",
+    lastOpenUsage: null,
     client: null,
     ownHostId: null,
     lastLauncher: null,
@@ -639,7 +651,7 @@ function enhanceDesktopTerminalTabClose(
     const directTarget = terminalCloseMatch?.[1]
       ? (hub.terminalByTerminalId.get(terminalCloseMatch[1]) ?? {
           tabId: "",
-          serverId: hub.ownHostId ?? "",
+          serverId: "",
           workspaceId: "",
           terminalId: terminalCloseMatch[1],
         })
@@ -707,6 +719,33 @@ function useSidebarForegroundColor(): string {
   return fg;
 }
 
+function setLastOpenUsage(hub: LauncherHubState, fn: () => void): void {
+  if (hub.lastOpenUsage === fn) return;
+  hub.lastOpenUsage = fn;
+  for (const listener of hub.openUsageListeners) {
+    try {
+      listener();
+    } catch {
+      // Ignore subscriber errors.
+    }
+  }
+}
+
+function useResolvedOpenUsage(): (() => void) | null {
+  const ctxOpenUsage = useContext(SidebarlyUsageActionCtx);
+  const hub = getLauncherHub();
+  const [fallback, setFallback] = useState<(() => void) | null>(() => hub.lastOpenUsage);
+  useEffect(() => {
+    setFallback(() => hub.lastOpenUsage);
+    const listener = () => setFallback(() => hub.lastOpenUsage);
+    hub.openUsageListeners.add(listener);
+    return () => {
+      hub.openUsageListeners.delete(listener);
+    };
+  }, [hub]);
+  return ctxOpenUsage ?? fallback;
+}
+
 function SidebarlyDesktopUsageIcon({
   FooterIconButton,
   label,
@@ -714,7 +753,7 @@ function SidebarlyDesktopUsageIcon({
   readonly FooterIconButton: ComponentType<Record<string, unknown>>;
   readonly label: string;
 }) {
-  const openUsage = useContext(SidebarlyUsageActionCtx);
+  const openUsage = useResolvedOpenUsage();
   if (!openUsage) return null;
   return createElement(FooterIconButton, {
     onPress: openUsage,
@@ -733,7 +772,7 @@ function SidebarlyMobileUsageButton({
   readonly glyphSize: number;
   readonly label: string;
 }) {
-  const openUsage = useContext(SidebarlyUsageActionCtx);
+  const openUsage = useResolvedOpenUsage();
   const fgColor = useSidebarForegroundColor();
   if (!openUsage) return null;
   return createElement(
@@ -829,7 +868,7 @@ function enhanceCompactSidebarUsage(
   props: Record<string, unknown>,
   key: unknown,
 ): unknown | null {
-  // Capture localized Usage label if UsageItemButton ever renders.
+  // Capture localized Usage label + openUsage callback if UsageItemButton ever renders.
   if (
     typeof props.label === "string" &&
     props.label.length > 0 &&
@@ -839,10 +878,12 @@ function enhanceCompactSidebarUsage(
     asRecord(props.state)
   ) {
     hub.usageLabel = props.label;
+    setLastOpenUsage(hub, props.onPress as () => void);
   }
 
   // 1. Capture Paseo's UsageSidebarRoot openUsage action context for both Desktop & Mobile.
   if (isUsageSidebarProviderProps(type, props)) {
+    setLastOpenUsage(hub, props.value as () => void);
     const rawChildren = props.children as readonly unknown[];
     const mainTree = rawChildren[0];
     const wrappedMain = Array.isArray(mainTree)
@@ -927,13 +968,17 @@ function enhanceCompactSidebarUsage(
   // 4. Mobile PhoneListTopView: remove the full-width Usage row from the very top of the sidebar.
   if (
     Array.isArray(props.children) &&
-    props.children.length === 4 &&
+    props.children.length >= 3 &&
     props.children[1] != null &&
     isValidElement(props.children[0]) &&
     isValidElement(props.children[1]) &&
-    containsTestID(props.children[0], "sidebar-phone-logo")
+    containsTestID(props.children[0], "sidebar-phone-logo") &&
+    !asRecord(props.children[1].props)?.items &&
+    !asRecord(props.children[1].props)?.onBeforeNavigate &&
+    !containsTestID(props.children[1], "sidebar-nav-separator", 1)
   ) {
-    const nextChildren = [props.children[0], null, props.children[2], props.children[3]];
+    const nextChildren = [...props.children];
+    nextChildren[1] = null;
     return orig(type, { ...props, children: nextChildren }, key);
   }
 
@@ -1713,16 +1758,6 @@ function enhanceMobileNativeTabElement(
  */
 export function installWorkspaceLauncher(client?: PluginClientContext): () => void {
   setMobileNativeReorderExecutor(tryReorderWorkspacePaneTabs);
-  const stopConfirmBypass = installTerminalConfirmBypass();
-  const stopNativeAlertBypass = installNativeTerminalAlertBypass();
-  const runtime = resolveMutableJsxRuntime();
-  if (!runtime) {
-    return () => {
-      stopNativeAlertBypass();
-      stopConfirmBypass();
-    };
-  }
-
   const hub = getLauncherHub();
   if (client) {
     hub.client = client;
@@ -1733,6 +1768,32 @@ export function installWorkspaceLauncher(client?: PluginClientContext): () => vo
       })
       .catch(() => undefined);
   }
+
+  const stopConfirmBypass = installTerminalConfirmBypass();
+  const stopNativeAlertBypass = installNativeTerminalAlertBypass();
+  const stopDomCloseInterceptor = installTerminalTabCloseDomInterceptor((terminalId) => {
+    const target = hub.terminalByTerminalId.get(terminalId) ?? {
+      tabId: "",
+      serverId: "",
+      workspaceId: "",
+      terminalId,
+    };
+    return tryKillTerminalTabImmediately(hub, target);
+  });
+  const stopDomUsageSync = installCompactUsageDomSync(() => hub.sidebarThemeColors);
+
+  const stopBase = () => {
+    stopDomUsageSync();
+    stopDomCloseInterceptor();
+    stopNativeAlertBypass();
+    stopConfirmBypass();
+  };
+
+  const runtime = resolveMutableJsxRuntime();
+  if (!runtime) {
+    return stopBase;
+  }
+
   let state = runtime[PATCH_STATE_KEY] as PatchedRuntimeState | undefined;
 
   if (!state) {
@@ -1784,16 +1845,14 @@ export function installWorkspaceLauncher(client?: PluginClientContext): () => vo
     } catch {
       runtime.jsx = origJsx;
       runtime.jsxs = origJsxs;
-      stopNativeAlertBypass();
-      stopConfirmBypass();
+      stopBase();
       return () => {};
     }
   }
 
   state.refCount += 1;
   return () => {
-    stopNativeAlertBypass();
-    stopConfirmBypass();
+    stopBase();
     clearPendingWorkspaceNewTabLaunch();
     state!.refCount = Math.max(0, state!.refCount - 1);
     if (state!.refCount === 0 && runtime[PATCH_STATE_KEY] === state) {

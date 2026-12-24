@@ -10,11 +10,51 @@ interface WebRect {
   readonly height: number;
 }
 
+interface WebElementStyle {
+  display?: string;
+  width?: string;
+  height?: string;
+  minWidth?: string;
+  minHeight?: string;
+  padding?: string;
+  margin?: string;
+  border?: string;
+  borderRadius?: string;
+  background?: string;
+  backgroundColor?: string;
+  color?: string;
+  cursor?: string;
+  displayMode?: string;
+  alignItems?: string;
+  justifyContent?: string;
+  flexShrink?: string;
+  outline?: string;
+  boxSizing?: string;
+  transition?: string;
+}
+
 interface WebElement {
+  tagName?: string;
+  style?: WebElementStyle;
+  dataset?: Record<string, string | undefined>;
+  parentElement?: WebElement | null;
+  nextElementSibling?: WebElement | null;
+  previousElementSibling?: WebElement | null;
+  children?: ArrayLike<WebElement>;
+  innerHTML?: string;
+  type?: string;
+  title?: string;
+  click?: () => void;
   blur?: () => void;
-  closest?: (selector: string) => unknown;
+  remove?: () => void;
+  closest?: (selector: string) => WebElement | null;
   querySelector?: (selector: string) => WebElement | null;
+  querySelectorAll?: (selector: string) => ArrayLike<WebElement>;
   getAttribute?: (name: string) => string | null;
+  setAttribute?: (name: string, value: string) => void;
+  insertAdjacentElement?: (position: string, element: WebElement) => WebElement | null;
+  addEventListener?: (type: string, listener: (event: any) => void, options?: boolean | { capture?: boolean }) => void;
+  removeEventListener?: (type: string, listener: (event: any) => void, options?: boolean | { capture?: boolean }) => void;
   getBoundingClientRect?: () => WebRect;
   clientLeft?: number;
   clientWidth?: number;
@@ -26,9 +66,18 @@ interface WebBodyStyle {
   cursor?: string;
 }
 
+interface WebMutationObserver {
+  observe(target: unknown, options?: { childList?: boolean; subtree?: boolean }): void;
+  disconnect(): void;
+}
+
+type WebMutationObserverCtor = new (callback: () => void) => WebMutationObserver;
+
 interface WebDocument {
   activeElement?: WebElement | null;
-  body?: { style?: WebBodyStyle } | null;
+  body?: (WebElement & { style?: WebBodyStyle }) | null;
+  createElement?: (tag: string) => WebElement;
+  querySelector?: (selector: string) => WebElement | null;
   querySelectorAll?: (selector: string) => ArrayLike<WebElement>;
 }
 
@@ -69,6 +118,14 @@ interface WebWindow {
   innerHeight?: number;
   navigator?: WebNavigator;
   KeyboardEvent?: WebKeyboardEventCtor;
+  MutationObserver?: WebMutationObserverCtor;
+  getComputedStyle?: (el: WebElement) => {
+    width?: string;
+    height?: string;
+    color?: string;
+    borderRadius?: string;
+    backgroundColor?: string;
+  };
   confirm?: (message?: string) => boolean;
   paseoDesktop?: { dialog?: WebDesktopDialog };
   matchMedia?(query: string): { matches: boolean };
@@ -613,6 +670,381 @@ export function installTerminalConfirmBypass(): () => void {
         }
       }
       delete winRecord[TERMINAL_CONFIRM_BYPASS_KEY];
+    }
+  };
+}
+
+/**
+ * Capture-phase DOM interceptor for Paseo desktop/web top-bar terminal tab close (`×`) and
+ * middle-click (`auxclick`). Fires BEFORE React's root click delegation, so even terminal tabs
+ * mounted before Sidebarly loaded or reloaded close immediately via Sidebarly's trash-can handler
+ * without ever reaching Paseo's confirmation alert.
+ */
+export function installTerminalTabCloseDomInterceptor(
+  onCloseTerminal: (terminalId: string) => boolean,
+): () => void {
+  if (Platform.OS !== "web" || typeof window === "undefined") {
+    return () => {};
+  }
+
+  const stopEvent = (ev: {
+    preventDefault?: () => void;
+    stopPropagation?: () => void;
+    stopImmediatePropagation?: () => void;
+  }) => {
+    ev.preventDefault?.();
+    ev.stopPropagation?.();
+    ev.stopImmediatePropagation?.();
+  };
+
+  const extractCloseButtonTerminalId = (target: WebElement | null | undefined): string | null => {
+    if (!target) return null;
+    const el = typeof target.closest === "function" ? target : target.parentElement;
+    if (!el || typeof el.closest !== "function") return null;
+    const btn = el.closest('[data-testid^="workspace-terminal-close-"]');
+    const testId = btn?.getAttribute?.("data-testid") ?? "";
+    if (!testId.startsWith("workspace-terminal-close-")) return null;
+    const id = testId.slice("workspace-terminal-close-".length);
+    return id.length > 0 ? id : null;
+  };
+
+  const onClickCapture = (ev: {
+    button?: number;
+    target?: WebElement | null;
+    preventDefault?: () => void;
+    stopPropagation?: () => void;
+    stopImmediatePropagation?: () => void;
+  }) => {
+    if (ev.button !== undefined && ev.button !== 0) return;
+    const terminalId = extractCloseButtonTerminalId(ev.target);
+    if (!terminalId) return;
+    if (onCloseTerminal(terminalId)) {
+      stopEvent(ev);
+    }
+  };
+
+  const onAuxClickCapture = (ev: {
+    button?: number;
+    target?: WebElement | null;
+    preventDefault?: () => void;
+    stopPropagation?: () => void;
+    stopImmediatePropagation?: () => void;
+  }) => {
+    if (ev.button !== 1) return;
+    const target = ev.target;
+    if (!target || typeof target.closest !== "function") return;
+    const tabEl = target.closest('[data-testid^="workspace-tab-"]');
+    const closeBtn = tabEl?.querySelector?.('[data-testid^="workspace-terminal-close-"]');
+    const testId = closeBtn?.getAttribute?.("data-testid") ?? "";
+    if (!testId.startsWith("workspace-terminal-close-")) return;
+    const terminalId = testId.slice("workspace-terminal-close-".length);
+    if (terminalId && onCloseTerminal(terminalId)) {
+      stopEvent(ev);
+    }
+  };
+
+  window.addEventListener("click", onClickCapture, true);
+  window.addEventListener("auxclick", onAuxClickCapture, true);
+  return () => {
+    window.removeEventListener("click", onClickCapture, true);
+    window.removeEventListener("auxclick", onAuxClickCapture, true);
+  };
+}
+
+const CIRCLE_GAUGE_SVG_MARKUP =
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15.6 2.7a10 10 0 1 0 5.7 5.7"/><circle cx="12" cy="12" r="2"/><path d="M13.4 10.6 19 5"/></svg>';
+
+/**
+ * Ensures Paseo's desktop (and compact web) Usage sidebar row is replaced by a single CircleGauge
+ * icon button even when `SidebarFooter` / `PhoneListTopView` already mounted before Sidebarly
+ * loaded or reloaded (where React Compiler caches prevent `jsx-runtime` from seeing the existing
+ * tree). Restores the DOM cleanly on plugin unload and yields automatically if React renders a
+ * native `[data-testid="sidebar-usage-icon"]`.
+ */
+export function installCompactUsageDomSync(
+  getColors: () => { readonly foreground: string; readonly foregroundMuted: string },
+): () => void {
+  if (Platform.OS !== "web" || typeof window === "undefined" || typeof document === "undefined") {
+    return () => {};
+  }
+
+  const hiddenElements = new Map<WebElement, string>();
+  const injectedButtons = new Set<WebElement>();
+  let rafId: number | null = null;
+  let observer: WebMutationObserver | null = null;
+
+  const hideElement = (el: WebElement | null | undefined) => {
+    if (!el || !el.style) return;
+    if (!hiddenElements.has(el)) {
+      hiddenElements.set(el, el.style.display ?? "");
+    }
+    if (el.style.display !== "none") {
+      el.style.display = "none";
+    }
+  };
+
+  const restoreHiddenElement = (el: WebElement) => {
+    const prev = hiddenElements.get(el);
+    if (prev !== undefined && el.style) {
+      el.style.display = prev;
+    }
+    hiddenElements.delete(el);
+  };
+
+  const removeInjected = (btn: WebElement) => {
+    btn.remove?.();
+    injectedButtons.delete(btn);
+  };
+
+  const buildUsageIconButton = (options: {
+    readonly widthPx: number;
+    readonly heightPx: number;
+    readonly iconPx: number;
+    readonly borderRadius: string;
+    readonly restColor: string;
+    readonly hoverColor: string;
+    readonly usageTrigger: WebElement;
+  }): WebElement | null => {
+    if (typeof document.createElement !== "function") return null;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.title = "Usage";
+    btn.setAttribute?.("aria-label", "Usage");
+    btn.setAttribute?.("data-testid", "sidebar-usage-icon");
+    btn.setAttribute?.("data-sidebarly-dom-usage", "1");
+    if (btn.style) {
+      btn.style.width = `${options.widthPx}px`;
+      btn.style.height = `${options.heightPx}px`;
+      btn.style.minWidth = `${options.widthPx}px`;
+      btn.style.minHeight = `${options.heightPx}px`;
+      btn.style.padding = "0";
+      btn.style.margin = "0";
+      btn.style.border = "0";
+      btn.style.borderRadius = options.borderRadius;
+      btn.style.background = "transparent";
+      btn.style.color = options.restColor;
+      btn.style.cursor = "pointer";
+      btn.style.display = "inline-flex";
+      btn.style.alignItems = "center";
+      btn.style.justifyContent = "center";
+      btn.style.flexShrink = "0";
+      btn.style.outline = "none";
+      btn.style.boxSizing = "border-box";
+    }
+    btn.innerHTML = CIRCLE_GAUGE_SVG_MARKUP.replace(
+      "<svg ",
+      `<svg width="${options.iconPx}" height="${options.iconPx}" `,
+    );
+    btn.addEventListener?.("pointerenter", () => {
+      if (btn.style) btn.style.color = options.hoverColor;
+    });
+    btn.addEventListener?.("pointerleave", () => {
+      if (btn.style) btn.style.color = options.restColor;
+    });
+    btn.addEventListener?.("click", (ev: { preventDefault?: () => void; stopPropagation?: () => void }) => {
+      ev.preventDefault?.();
+      ev.stopPropagation?.();
+      // Click the live (hidden) Paseo sidebar-usage button so Paseo's own UsageModal opens.
+      const liveTrigger =
+        document.querySelector?.('[data-testid="sidebar-usage"]') ?? options.usageTrigger;
+      liveTrigger?.click?.();
+    });
+    return btn;
+  };
+
+  const syncDesktopFooter = () => {
+    const footer = document.querySelector?.('[data-testid="sidebar-footer"]');
+    const bottomLine = document.querySelector?.('[data-testid="sidebar-footer-bottom-line"]');
+    if (!footer || !bottomLine) return;
+
+    const usageBtn = footer.querySelector?.('[data-testid="sidebar-usage"]');
+    const nativeUsageIcon = bottomLine.querySelector?.(
+      '[data-testid="sidebar-usage-icon"]:not([data-sidebarly-dom-usage="1"])',
+    );
+    const existingDomIcon = bottomLine.querySelector?.('[data-sidebarly-dom-usage="1"]');
+
+    if (nativeUsageIcon) {
+      if (existingDomIcon) removeInjected(existingDomIcon);
+      return;
+    }
+
+    if (!usageBtn) {
+      if (existingDomIcon) removeInjected(existingDomIcon);
+      return;
+    }
+
+    // Hide the Usage item row inside footerRows; if footerRows has no other visible items, hide
+    // footerRows and its 1px spacer sibling so zero vertical height is wasted above the icons.
+    let itemWrapper: WebElement | null | undefined = usageBtn.parentElement;
+    let footerRows: WebElement | null | undefined = null;
+    while (itemWrapper && itemWrapper.parentElement && itemWrapper.parentElement !== footer) {
+      if (itemWrapper.parentElement.parentElement === footer) {
+        footerRows = itemWrapper.parentElement;
+        break;
+      }
+      itemWrapper = itemWrapper.parentElement;
+    }
+    if (footerRows) {
+      hideElement(itemWrapper);
+      const kids = footerRows.children;
+      let otherVisible = false;
+      if (kids) {
+        for (let i = 0; i < kids.length; i += 1) {
+          const k = kids[i];
+          if (k && k !== itemWrapper && k.style?.display !== "none") {
+            otherVisible = true;
+            break;
+          }
+        }
+      }
+      if (!otherVisible) {
+        hideElement(footerRows);
+        const spacer = footerRows.nextElementSibling;
+        if (spacer && spacer !== bottomLine) {
+          hideElement(spacer);
+        }
+      }
+    } else {
+      hideElement(usageBtn);
+    }
+
+    // Measure sibling FooterIconButton for pixel-perfect icon size, footprint, and theme colors.
+    const refBtn =
+      bottomLine.querySelector?.('[data-testid="sidebar-add-project"]') ??
+      bottomLine.querySelector?.('[data-testid="sidebar-schedules"]') ??
+      bottomLine.querySelector?.('[data-testid="sidebar-archived"]') ??
+      bottomLine.querySelector?.('[data-testid="sidebar-settings"]');
+    const refRect = refBtn?.getBoundingClientRect?.();
+    const refSvg = refBtn?.querySelector?.("svg");
+    const refSvgRect = refSvg?.getBoundingClientRect?.();
+    const computedRef = refBtn && window.getComputedStyle ? window.getComputedStyle(refBtn) : null;
+    const computedSvg = refSvg && window.getComputedStyle ? window.getComputedStyle(refSvg) : null;
+    const colors = getColors();
+    const restColor = computedSvg?.color || colors.foregroundMuted;
+    const hoverColor = colors.foreground;
+
+    if (existingDomIcon) {
+      if (existingDomIcon.style) existingDomIcon.style.color = restColor;
+      return;
+    }
+
+    const widthPx = refRect && refRect.width > 12 ? Math.round(refRect.width) : 28;
+    const heightPx = refRect && refRect.height > 12 ? Math.round(refRect.height) : 28;
+    const iconPx = refSvgRect && refSvgRect.width > 8 ? Math.round(refSvgRect.width) : 16;
+    const borderRadius = computedRef?.borderRadius || "6px";
+
+    const domBtn = buildUsageIconButton({
+      widthPx,
+      heightPx,
+      iconPx,
+      borderRadius,
+      restColor,
+      hoverColor,
+      usageTrigger: usageBtn,
+    });
+    if (!domBtn) return;
+
+    const addProject = bottomLine.querySelector?.('[data-testid="sidebar-add-project"]');
+    if (addProject?.insertAdjacentElement) {
+      addProject.insertAdjacentElement("afterend", domBtn);
+    } else if (bottomLine.insertAdjacentElement) {
+      bottomLine.insertAdjacentElement("afterbegin", domBtn);
+    }
+    injectedButtons.add(domBtn);
+  };
+
+  const syncCompactMobileWeb = () => {
+    const phoneLogo = document.querySelector?.('[data-testid="sidebar-phone-logo"]');
+    const floatingBar = document.querySelector?.('[data-testid="sidebar-floating-bar"]');
+    if (!phoneLogo || !floatingBar) return;
+
+    const searchBtn = floatingBar.querySelector?.('[data-testid="sidebar-search"]');
+    const usageBtn = document.querySelector?.('[data-testid="sidebar-usage"]');
+    const nativeUsageIcon = floatingBar.querySelector?.(
+      '[data-testid="sidebar-usage-icon"]:not([data-sidebarly-dom-usage="1"])',
+    );
+    const existingDomIcon = floatingBar.querySelector?.('[data-sidebarly-dom-usage="1"]');
+
+    if (nativeUsageIcon) {
+      if (existingDomIcon) removeInjected(existingDomIcon);
+      return;
+    }
+
+    if (!usageBtn || !searchBtn) return;
+
+    // Hide the usageStrip container directly under PhoneListTopView's leadingLine.
+    let strip: WebElement | null | undefined = usageBtn;
+    while (strip?.parentElement && !strip.parentElement.querySelector?.('[data-testid="sidebar-phone-logo"]')) {
+      strip = strip.parentElement;
+    }
+    hideElement(strip);
+
+    const refRect = searchBtn.getBoundingClientRect?.();
+    const refSvg = searchBtn.querySelector?.("svg");
+    const refSvgRect = refSvg?.getBoundingClientRect?.();
+    const computedSvg = refSvg && window.getComputedStyle ? window.getComputedStyle(refSvg) : null;
+    const colors = getColors();
+    const fgColor = computedSvg?.color || colors.foreground;
+
+    if (existingDomIcon) {
+      if (existingDomIcon.style) existingDomIcon.style.color = fgColor;
+      return;
+    }
+
+    const domBtn = buildUsageIconButton({
+      widthPx: refRect && refRect.width > 16 ? Math.round(refRect.width) : 40,
+      heightPx: refRect && refRect.height > 16 ? Math.round(refRect.height) : 40,
+      iconPx: refSvgRect && refSvgRect.width > 10 ? Math.round(refSvgRect.width) : 20,
+      borderRadius: "9999px",
+      restColor: fgColor,
+      hoverColor: fgColor,
+      usageTrigger: usageBtn,
+    });
+    if (!domBtn) return;
+
+    searchBtn.insertAdjacentElement?.("afterend", domBtn);
+    injectedButtons.add(domBtn);
+  };
+
+  const runSync = () => {
+    try {
+      syncDesktopFooter();
+      syncCompactMobileWeb();
+    } catch {
+      // Never break host UI if DOM layout changes.
+    }
+  };
+
+  const scheduleSync = () => {
+    if (rafId !== null) return;
+    if (typeof window.requestAnimationFrame === "function") {
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        runSync();
+      });
+    } else {
+      runSync();
+    }
+  };
+
+  runSync();
+  const settleTimer = setTimeout(runSync, 250);
+  if (typeof window.MutationObserver === "function" && document.body) {
+    observer = new window.MutationObserver(scheduleSync);
+    observer.observe(document.body, { childList: true, subtree: true });
+  }
+
+  return () => {
+    clearTimeout(settleTimer);
+    if (rafId !== null && typeof window.cancelAnimationFrame === "function") {
+      window.cancelAnimationFrame(rafId);
+    }
+    observer?.disconnect();
+    for (const btn of [...injectedButtons]) {
+      removeInjected(btn);
+    }
+    for (const el of [...hiddenElements.keys()]) {
+      restoreHiddenElement(el);
     }
   };
 }
