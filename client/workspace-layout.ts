@@ -59,6 +59,7 @@ export interface FocusedTabInfo {
   readonly panelId: string;
   readonly terminalId: string | null;
   readonly agentId: string | null;
+  readonly browserId: string | null;
 }
 
 export interface DraftTabEntry {
@@ -259,7 +260,14 @@ export function useFocusedTab(
         tab.panelId === "paseo/agent" && tab.params.agentId !== undefined
           ? String(tab.params.agentId)
           : "";
-      return `${tab.id}\u0000${tab.panelId}\u0000${terminalId}\u0000${agentId}`;
+      const browserId =
+        (tab.panelId === "paseo/browser" ||
+          tab.panelId === "sidebarly/remote-browser" ||
+          tab.panelId.endsWith("/remote-browser")) &&
+        tab.params.browserId !== undefined
+          ? String(tab.params.browserId)
+          : "";
+      return `${tab.id}\u0000${tab.panelId}\u0000${terminalId}\u0000${agentId}\u0000${browserId}`;
     } catch {
       return null;
     }
@@ -269,12 +277,13 @@ export function useFocusedTab(
 
   return useMemo(() => {
     if (!rawKey) return null;
-    const [tabId, panelId, terminalId, agentId] = rawKey.split("\u0000");
+    const [tabId, panelId, terminalId, agentId, browserId] = rawKey.split("\u0000");
     return {
       tabId,
       panelId,
       terminalId: terminalId || null,
       agentId: agentId || null,
+      browserId: browserId || null,
     };
   }, [rawKey]);
 }

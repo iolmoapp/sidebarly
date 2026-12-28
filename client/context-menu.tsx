@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useState } from "react";
-import { Modal as RNModal, Platform, Pressable, Text, View } from "react-native";
+import { Keyboard, Modal as RNModal, Platform, Pressable, Text, View } from "react-native";
 import { Icon, Modal, TextInput } from "@getpaseo/plugin/client/ui";
 import type { SidebarPalette } from "./theme";
 import { getViewportSize, onEscapeKey } from "./web";
@@ -253,11 +253,17 @@ export function RenameModal({
   const trimmed = draft.trim();
   const canSave = !busy && (dialog.allowEmpty || trimmed.length > 0);
 
+  const dismissWithKeyboard = () => {
+    Keyboard.dismiss();
+    onClose();
+  };
+
   const submit = async () => {
     if (!canSave) return;
     setBusy(true);
     try {
       await dialog.onSave(trimmed.length > 0 ? trimmed : null);
+      Keyboard.dismiss();
       onClose();
     } finally {
       setBusy(false);
@@ -268,7 +274,7 @@ export function RenameModal({
     <Modal
       title={dialog.modalTitle}
       open
-      onOpenChange={(open) => !open && !busy && onClose()}
+      onOpenChange={(open) => !open && !busy && dismissWithKeyboard()}
     >
       <Modal.Content contentContainerStyle={{ padding: 16, gap: 14 }}>
         <TextInput
@@ -296,7 +302,7 @@ export function RenameModal({
           <Pressable
             accessibilityRole="button"
             disabled={busy}
-            onPress={onClose}
+            onPress={dismissWithKeyboard}
             style={({ pressed }) => ({
               paddingHorizontal: 14,
               paddingVertical: 8,

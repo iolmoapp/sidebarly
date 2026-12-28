@@ -1,13 +1,15 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
-import { Icon } from "@getpaseo/plugin/client/ui";
+import { Icon, copyText } from "@getpaseo/plugin/client/ui";
 import {
   cloneElement,
   createContext,
   createElement,
   isValidElement,
+  useCallback,
   useContext,
   useEffect,
   useState,
+  useSyncExternalStore,
   type ComponentType,
   type ReactElement,
 } from "react";
@@ -42,11 +44,18 @@ interface WorkspaceLauncherLike {
   launch(
     selection:
       | { kind: "agent" | "browser" }
-      | { kind: "target"; target: { kind: "draft"; draftId: string } },
-    destination: { kind: "open"; paneId?: string },
+      | {
+          kind: "target";
+          target:
+            | { kind: "draft"; draftId: string }
+            | { kind: "agent"; agentId: string }
+            | { kind: "new_tab" };
+        },
+    destination: { kind: "open"; paneId?: string } | { kind: "replace"; tabId: string },
   ): void;
   showBrowser: boolean;
-  terminalDisabled: boolean;
+  terminalDisabled?: boolean;
+  showChanges?: boolean;
 }
 
 type DraftTabOpener = (options?: { paneId?: string }) => void;
@@ -68,11 +77,54 @@ interface TerminalTabTarget {
   readonly terminalId: string;
 }
 
+interface BrowserTabTarget {
+  readonly tabId: string;
+  readonly serverId: string;
+  readonly workspaceId: string;
+  readonly browserId: string;
+}
+
 export type TerminalKillBridge = (
   terminalId: string,
   serverId?: string,
   workspaceId?: string,
 ) => boolean;
+
+export type BrowserCopyIdBridge = (browserId: string) => void;
+export type BrowserRenameBridge = (browserId: string) => void;
+export type BrowserLaunchBridge = (workspaceId: string) => void;
+export type WorkspaceOpenBridge = (workspaceId: string) => boolean;
+
+export interface BrowserTitleInfo {
+  readonly customTitle: string | null;
+  readonly displayTitle: string;
+  readonly defaultTitle: string;
+  readonly workspaceId?: string;
+}
+
+export interface BrowserTitleSource {
+  subscribe(listener: () => void): () => void;
+  getTitleInfo(browserId: string): BrowserTitleInfo | null;
+  isHostOnline(): boolean;
+}
+
+export type BrowserRenameExecutor = (
+  browserId: string,
+  title: string | null,
+) => Promise<void>;
+
+interface PendingBrowserRename {
+  readonly browserId: string;
+  readonly workspaceId: string | null;
+  readonly currentTitle: string;
+  readonly defaultTitle: string;
+}
+
+interface MobileSwitcherContextState {
+  readonly wsKey: string;
+  readonly workspaceId: string;
+  readonly close: (() => void) | null;
+}
 
 export interface SidebarThemeColors {
   readonly foreground: string;
@@ -91,13 +143,34 @@ interface LauncherHubState {
   readonly observedWorkspaceKeyById: Map<string, string>;
   readonly terminalByTabId: Map<string, TerminalTabTarget>;
   readonly terminalByTerminalId: Map<string, TerminalTabTarget>;
+  readonly browserByTabId: Map<string, BrowserTabTarget>;
+  readonly browserByBrowserId: Map<string, BrowserTabTarget>;
   readonly recentlyKilledTerminalIds: Map<string, number>;
   readonly reordererReadyListeners: Set<(wsKey: string) => void>;
   readonly launcherReadyListeners: Set<(wsKey: string) => void>;
+  readonly draftObservedListeners: Set<(wsKey: string) => void>;
+  readonly browserObservedListeners: Set<(wsKey: string) => void>;
   readonly workspaceObservedListeners: Set<(workspaceId: string, internalWsKey: string) => void>;
   readonly themeListeners: Set<() => void>;
   readonly openUsageListeners: Set<() => void>;
+  readonly toolbarButtonListeners: Set<() => void>;
+  readonly browserRenameModalListeners: Set<() => void>;
+  readonly mountedRenameModalIds: Set<number>;
+  readonly mountedRenameModalWsById: Map<number, string>;
+  remoteCloseBypassCount: number;
+  remoteCloseBypassUntil: number;
   terminalKillBridge: TerminalKillBridge | null;
+  browserCopyIdBridge: BrowserCopyIdBridge | null;
+  browserRenameBridge: BrowserRenameBridge | null;
+  browserLaunchBridge: BrowserLaunchBridge | null;
+  browserLaunchFallback: BrowserLaunchBridge | null;
+  browserTitleSource: BrowserTitleSource | null;
+  browserRenameExecutor: BrowserRenameExecutor | null;
+  pendingBrowserRename: PendingBrowserRename | null;
+  mobileSwitcherContext: MobileSwitcherContextState | null;
+  workspaceOpenBridge: WorkspaceOpenBridge | null;
+  mobileToolbarButton: ComponentType<Record<string, unknown>> | null;
+  desktopUsageNeedsOverflow: boolean;
   sidebarThemeColors: SidebarThemeColors;
   usageLabel: string;
   lastOpenUsage: (() => void) | null;
@@ -143,14 +216,53 @@ function getLauncherHub(): LauncherHubState {
     if (!mutable.launcherReadyListeners) {
       mutable.launcherReadyListeners = new Set<(wsKey: string) => void>();
     }
+    if (!mutable.draftObservedListeners) {
+      mutable.draftObservedListeners = new Set<(wsKey: string) => void>();
+    }
     if (!mutable.workspaceObservedListeners) {
       mutable.workspaceObservedListeners = new Set<(workspaceId: string, internalWsKey: string) => void>();
     }
+    if (typeof mutable.remoteCloseBypassCount !== "number") mutable.remoteCloseBypassCount = 0;
+    if (typeof mutable.remoteCloseBypassUntil !== "number") mutable.remoteCloseBypassUntil = 0;
     if (!mutable.terminalByTabId) {
       mutable.terminalByTabId = new Map<string, TerminalTabTarget>();
     }
     if (!mutable.terminalByTerminalId) {
       mutable.terminalByTerminalId = new Map<string, TerminalTabTarget>();
+    }
+    if (!mutable.browserByTabId) {
+      mutable.browserByTabId = new Map<string, BrowserTabTarget>();
+    }
+    if (!mutable.browserByBrowserId) {
+      mutable.browserByBrowserId = new Map<string, BrowserTabTarget>();
+    }
+    if (!mutable.browserObservedListeners) {
+      mutable.browserObservedListeners = new Set<(wsKey: string) => void>();
+    }
+    if (!mutable.toolbarButtonListeners) {
+      mutable.toolbarButtonListeners = new Set<() => void>();
+    }
+    if (!mutable.browserRenameModalListeners) {
+      mutable.browserRenameModalListeners = new Set<() => void>();
+    }
+    if (!mutable.mountedRenameModalIds) {
+      mutable.mountedRenameModalIds = new Set<number>();
+    }
+    if (!mutable.mountedRenameModalWsById) {
+      mutable.mountedRenameModalWsById = new Map<number, string>();
+    }
+    if (!("browserCopyIdBridge" in mutable)) mutable.browserCopyIdBridge = null;
+    if (!("browserRenameBridge" in mutable)) mutable.browserRenameBridge = null;
+    if (!("browserLaunchBridge" in mutable)) mutable.browserLaunchBridge = null;
+    if (!("browserLaunchFallback" in mutable)) mutable.browserLaunchFallback = null;
+    if (!("browserTitleSource" in mutable)) mutable.browserTitleSource = null;
+    if (!("browserRenameExecutor" in mutable)) mutable.browserRenameExecutor = null;
+    if (!("pendingBrowserRename" in mutable)) mutable.pendingBrowserRename = null;
+    if (!("mobileSwitcherContext" in mutable)) mutable.mobileSwitcherContext = null;
+    if (!("workspaceOpenBridge" in mutable)) mutable.workspaceOpenBridge = null;
+    if (!("mobileToolbarButton" in mutable)) mutable.mobileToolbarButton = null;
+    if (typeof mutable.desktopUsageNeedsOverflow !== "boolean") {
+      mutable.desktopUsageNeedsOverflow = false;
     }
     if (!mutable.recentlyKilledTerminalIds) {
       mutable.recentlyKilledTerminalIds = new Map<string, number>();
@@ -181,13 +293,34 @@ function getLauncherHub(): LauncherHubState {
     observedWorkspaceKeyById: new Map(),
     terminalByTabId: new Map(),
     terminalByTerminalId: new Map(),
+    browserByTabId: new Map(),
+    browserByBrowserId: new Map(),
     recentlyKilledTerminalIds: new Map(),
     reordererReadyListeners: new Set(),
     launcherReadyListeners: new Set(),
+    draftObservedListeners: new Set(),
+    browserObservedListeners: new Set(),
     workspaceObservedListeners: new Set(),
     themeListeners: new Set(),
     openUsageListeners: new Set(),
+    toolbarButtonListeners: new Set(),
+    browserRenameModalListeners: new Set(),
+    mountedRenameModalIds: new Set(),
+    mountedRenameModalWsById: new Map(),
+    remoteCloseBypassCount: 0,
+    remoteCloseBypassUntil: 0,
     terminalKillBridge: null,
+    browserCopyIdBridge: null,
+    browserRenameBridge: null,
+    browserLaunchBridge: null,
+    browserLaunchFallback: null,
+    browserTitleSource: null,
+    browserRenameExecutor: null,
+    pendingBrowserRename: null,
+    mobileSwitcherContext: null,
+    workspaceOpenBridge: null,
+    mobileToolbarButton: null,
+    desktopUsageNeedsOverflow: false,
     sidebarThemeColors: DEFAULT_THEME_COLORS,
     usageLabel: "Usage",
     lastOpenUsage: null,
@@ -210,6 +343,126 @@ export function registerTerminalKillBridge(bridge: TerminalKillBridge): () => vo
       hub.terminalKillBridge = null;
     }
   };
+}
+
+/** Connects Sidebarly's toast-backed Copy ID helper for Paseo's native browser tab context menus. */
+export function registerBrowserCopyIdBridge(bridge: BrowserCopyIdBridge): () => void {
+  const hub = getLauncherHub();
+  hub.browserCopyIdBridge = bridge;
+  return () => {
+    if (hub.browserCopyIdBridge === bridge) {
+      hub.browserCopyIdBridge = null;
+    }
+  };
+}
+
+/** Connects Sidebarly's fallback Rename modal bridge for native browser tab menus. */
+export function registerBrowserRenameBridge(bridge: BrowserRenameBridge): () => void {
+  const hub = getLauncherHub();
+  hub.browserRenameBridge = bridge;
+  return () => {
+    if (hub.browserRenameBridge === bridge) {
+      hub.browserRenameBridge = null;
+    }
+  };
+}
+
+/** Connects Sidebarly's remote browser tab launcher for Mobile's topbar Workspace tabs footer. */
+export function registerBrowserLaunchBridge(bridge: BrowserLaunchBridge): () => void {
+  const hub = getLauncherHub();
+  hub.browserLaunchBridge = bridge;
+  return () => {
+    if (hub.browserLaunchBridge === bridge) {
+      hub.browserLaunchBridge = null;
+    }
+  };
+}
+
+/** Fallback launcher registered by startBrowserSync for Mobile topbar before SidebarlyView mounts. */
+export function registerBrowserLaunchFallback(bridge: BrowserLaunchBridge): () => void {
+  const hub = getLauncherHub();
+  hub.browserLaunchFallback = bridge;
+  return () => {
+    if (hub.browserLaunchFallback === bridge) {
+      hub.browserLaunchFallback = null;
+    }
+  };
+}
+
+/** Connects live browser title + host-online state so native topbar tabs reflect renamed titles. */
+export function registerBrowserTitleSource(source: BrowserTitleSource): () => void {
+  const hub = getLauncherHub();
+  hub.browserTitleSource = source;
+  return () => {
+    if (hub.browserTitleSource === source) {
+      hub.browserTitleSource = null;
+    }
+  };
+}
+
+/** Connects the RPC executor used by Paseo's native AdaptiveRenameModal for browser tabs. */
+export function registerBrowserRenameExecutor(executor: BrowserRenameExecutor): () => void {
+  const hub = getLauncherHub();
+  hub.browserRenameExecutor = executor;
+  return () => {
+    if (hub.browserRenameExecutor === executor) {
+      hub.browserRenameExecutor = null;
+    }
+  };
+}
+
+/** Connects Sidebarly's workspace navigation helper so Desktop can mount an unvisited workspace for remote browser launch. */
+export function registerWorkspaceOpenBridge(bridge: WorkspaceOpenBridge): () => void {
+  const hub = getLauncherHub();
+  hub.workspaceOpenBridge = bridge;
+  return () => {
+    if (hub.workspaceOpenBridge === bridge) {
+      hub.workspaceOpenBridge = null;
+    }
+  };
+}
+
+export function tryOpenWorkspaceOnClient(workspaceId: string): boolean {
+  const hub = getLauncherHub();
+  if (!hub.workspaceOpenBridge) return false;
+  try {
+    return hub.workspaceOpenBridge(workspaceId);
+  } catch {
+    return false;
+  }
+}
+
+export function subscribeObservedBrowserTabs(
+  onObserved: (internalWsKey: string) => void,
+): () => void {
+  const hub = getLauncherHub();
+  hub.browserObservedListeners.add(onObserved);
+  return () => {
+    hub.browserObservedListeners.delete(onObserved);
+  };
+}
+
+export function getObservedBrowserTabTarget(browserId: string): BrowserTabTarget | null {
+  return getLauncherHub().browserByBrowserId.get(browserId) ?? null;
+}
+
+/** Registers a browser tab's `tabId <-> browserId` mapping discovered via workspaceLayout / browser sync. */
+export function recordKnownBrowserTabTarget(target: BrowserTabTarget): void {
+  const hub = getLauncherHub();
+  if (target.tabId) {
+    hub.browserByTabId.set(target.tabId, target);
+    if (hub.browserByTabId.size > 512) {
+      const oldest = hub.browserByTabId.keys().next().value;
+      if (oldest !== undefined) hub.browserByTabId.delete(oldest);
+    }
+  }
+  if (target.browserId) {
+    hub.browserByBrowserId.set(target.browserId, target);
+    if (hub.browserByBrowserId.size > 512) {
+      const oldest = hub.browserByBrowserId.keys().next().value;
+      if (oldest !== undefined) hub.browserByBrowserId.delete(oldest);
+    }
+  }
 }
 
 /** Publishes Paseo's live theme colors from SidebarlyView to compact sidebar chrome icons. */
@@ -258,6 +511,83 @@ function getUsageActionContext(): ReturnType<typeof createContext<(() => void) |
 }
 
 const SidebarlyUsageActionCtx = getUsageActionContext();
+
+const BROWSER_RENAME_WS_CTX_KEY = Symbol.for("sidebarly.browserRenameWsCtx.v1");
+
+function getBrowserRenameWsContext(): ReturnType<typeof createContext<string | null>> {
+  const g = globalThis as Record<symbol, ReturnType<typeof createContext<string | null>> | undefined>;
+  let ctx = g[BROWSER_RENAME_WS_CTX_KEY];
+  if (!ctx) {
+    ctx = createContext<string | null>(null);
+    g[BROWSER_RENAME_WS_CTX_KEY] = ctx;
+  }
+  return ctx;
+}
+
+const BrowserRenameWsCtx = getBrowserRenameWsContext();
+let renameModalInstanceSeq = 1;
+
+function notifyBrowserRenameModalListeners(hub: LauncherHubState): void {
+  for (const listener of hub.browserRenameModalListeners) {
+    try {
+      listener();
+    } catch {
+      // Ignore subscriber errors.
+    }
+  }
+}
+
+function setPendingBrowserRename(hub: LauncherHubState, next: PendingBrowserRename | null): void {
+  hub.pendingBrowserRename = next;
+  notifyBrowserRenameModalListeners(hub);
+}
+
+function openNativeBrowserRename(
+  hub: LauncherHubState,
+  browserId: string,
+  workspaceIdHint?: string | null,
+): void {
+  if (!browserId) return;
+  const titleInfo = hub.browserTitleSource?.getTitleInfo(browserId) ?? null;
+  const target = hub.browserByBrowserId.get(browserId);
+  const workspaceId = workspaceIdHint || titleInfo?.workspaceId || target?.workspaceId || null;
+  const currentTitle = titleInfo?.customTitle || titleInfo?.displayTitle || "";
+  const defaultTitle = titleInfo?.defaultTitle || "about:blank";
+
+  const hasMatchingAdaptiveHost =
+    hub.mountedRenameModalIds.size > 0 &&
+    (!workspaceId ||
+      [...hub.mountedRenameModalWsById.values()].some((ws) => ws === workspaceId) ||
+      hub.mountedRenameModalWsById.size === 0);
+
+  if (hasMatchingAdaptiveHost && hub.browserRenameExecutor) {
+    setPendingBrowserRename(hub, {
+      browserId,
+      workspaceId,
+      currentTitle,
+      defaultTitle,
+    });
+    return;
+  }
+
+  if (hub.browserRenameBridge) {
+    try {
+      hub.browserRenameBridge(browserId);
+      return;
+    } catch {
+      // Fall through to native modal if mounted.
+    }
+  }
+
+  if (hub.mountedRenameModalIds.size > 0 && hub.browserRenameExecutor) {
+    setPendingBrowserRename(hub, {
+      browserId,
+      workspaceId: null,
+      currentTitle,
+      defaultTitle,
+    });
+  }
+}
 
 function splitInternalWorkspaceKey(wsKey: string): { serverId: string; workspaceId: string } | null {
   const colonIdx = wsKey.indexOf(":");
@@ -311,7 +641,521 @@ function recordObservedTerminalTabs(hub: LauncherHubState, wsKey: string, rawTab
     } else if (hub.terminalByTabId.has(tabId)) {
       hub.terminalByTabId.delete(tabId);
     }
+
+    let browserId: string | null = null;
+    if (target.kind === "browser" && typeof target.browserId === "string" && target.browserId) {
+      browserId = target.browserId;
+    } else if (
+      target.kind === "plugin" &&
+      target.pluginId === "sidebarly" &&
+      target.panelId === "remote-browser"
+    ) {
+      const params = asRecord(target.params);
+      if (params && typeof params.browserId === "string" && params.browserId) {
+        browserId = params.browserId;
+      }
+    }
+    if (browserId) {
+      const prev = hub.browserByTabId.get(tabId);
+      const nextTarget: BrowserTabTarget = {
+        tabId,
+        serverId: parsedWs.serverId,
+        workspaceId: parsedWs.workspaceId,
+        browserId,
+      };
+      hub.browserByTabId.set(tabId, nextTarget);
+      if (hub.browserByTabId.size > 512) {
+        const oldest = hub.browserByTabId.keys().next().value;
+        if (oldest !== undefined) hub.browserByTabId.delete(oldest);
+      }
+      hub.browserByBrowserId.set(browserId, nextTarget);
+      if (hub.browserByBrowserId.size > 512) {
+        const oldest = hub.browserByBrowserId.keys().next().value;
+        if (oldest !== undefined) hub.browserByBrowserId.delete(oldest);
+      }
+      if (!prev || prev.browserId !== browserId || prev.workspaceId !== parsedWs.workspaceId) {
+        if (hub.browserObservedListeners.size > 0) {
+          setTimeout(() => {
+            for (const listener of hub.browserObservedListeners) {
+              try {
+                listener(wsKey);
+              } catch {
+                // Ignore subscriber errors.
+              }
+            }
+          }, 0);
+        }
+      }
+    } else if (hub.browserByTabId.has(tabId)) {
+      const prev = hub.browserByTabId.get(tabId);
+      hub.browserByTabId.delete(tabId);
+      if (prev && hub.browserByBrowserId.get(prev.browserId)?.tabId === tabId) {
+        hub.browserByBrowserId.delete(prev.browserId);
+      }
+    }
   }
+}
+
+function copyBrowserIdViaHub(hub: LauncherHubState, browserId: string): void {
+  if (!browserId) return;
+  if (hub.browserCopyIdBridge) {
+    try {
+      hub.browserCopyIdBridge(browserId);
+      return;
+    } catch {
+      // Fall back to direct clipboard copy.
+    }
+  }
+  void copyText(browserId).catch(() => {});
+}
+
+function resolveBrowserIdForTabId(hub: LauncherHubState, tabId: string): string | null {
+  if (!tabId) return null;
+  const cached = hub.browserByTabId.get(tabId);
+  if (cached?.browserId) return cached.browserId;
+  // Paseo's deterministic browser tab ID format is `browser_<browserId>`.
+  if (tabId.startsWith("browser_") && tabId.length > "browser_".length) {
+    return tabId.slice("browser_".length);
+  }
+
+  const client = hub.client;
+  if (!client || typeof client.workspaceLayout !== "function") return null;
+  for (const wsId of hub.observedWorkspaceKeyById.keys()) {
+    try {
+      const state = client.workspaceLayout(wsId).get();
+      const tab = state.tabs.find((item) => item.id === tabId);
+      if (
+        tab &&
+        (tab.panelId === "paseo/browser" ||
+          tab.panelId === "sidebarly/remote-browser" ||
+          tab.panelId.endsWith("/remote-browser")) &&
+        tab.params.browserId !== undefined
+      ) {
+        const browserId = String(tab.params.browserId);
+        if (browserId) {
+          const wsKey = hub.observedWorkspaceKeyById.get(wsId) ?? "";
+          const parsedWs = splitInternalWorkspaceKey(wsKey);
+          const resolved: BrowserTabTarget = {
+            tabId,
+            serverId: parsedWs?.serverId ?? hub.ownHostId ?? "",
+            workspaceId: wsId,
+            browserId,
+          };
+          hub.browserByTabId.set(tabId, resolved);
+          hub.browserByBrowserId.set(browserId, resolved);
+          return browserId;
+        }
+      }
+    } catch {
+      // Ignore unavailable workspace layout.
+    }
+  }
+  return null;
+}
+
+/**
+ * Subscribes a native Paseo `WorkspaceTabPresentationResolver` instance to Sidebarly's synced
+ * browser titles so renamed browser tabs update immediately in Desktop's topbar, tooltip,
+ * drag ghost, and Mobile's Workspace tabs switcher.
+ */
+function BrowserTabPresentationOverride({
+  origType,
+  origJsx,
+  origProps,
+  browserId,
+  isRemote,
+}: {
+  readonly origType: unknown;
+  readonly origJsx: JsxFn;
+  readonly origProps: Record<string, unknown>;
+  readonly browserId: string;
+  readonly isRemote: boolean;
+}) {
+  const hub = getLauncherHub();
+  const subscribe = useCallback(
+    (onStoreChange: () => void) => {
+      const source = hub.browserTitleSource;
+      return source ? source.subscribe(onStoreChange) : () => {};
+    },
+    [hub],
+  );
+  const getOverrideLabel = useCallback((): string | null => {
+    const info = hub.browserTitleSource?.getTitleInfo(browserId);
+    if (!info) return null;
+    if (isRemote) return info.displayTitle || null;
+    return info.customTitle;
+  }, [hub, browserId, isRemote]);
+
+  const overrideLabel = useSyncExternalStore(subscribe, getOverrideLabel, getOverrideLabel);
+  const origChildren = origProps.children as (presentation: Record<string, unknown>) => unknown;
+  const wrappedChildren = useCallback(
+    (presentation: Record<string, unknown>) => {
+      if (overrideLabel) {
+        return origChildren({
+          ...presentation,
+          label: overrideLabel,
+          tooltip: overrideLabel,
+        });
+      }
+      return origChildren(presentation);
+    },
+    [origChildren, overrideLabel],
+  );
+
+  return origJsx(origType, { ...origProps, children: wrappedChildren }) as ReactElement;
+}
+
+/**
+ * Wraps Paseo's native `AdaptiveRenameModal` (inside `WorkspaceDialogs`) so selecting "Rename"
+ * from Desktop's topbar right-click menu or Mobile's `[N]` tab switcher `...` menu opens Paseo's
+ * own themed rename sheet/dialog even when the mobile sidebar drawer is closed.
+ */
+function BrowserRenameAdaptiveModalWrapper({
+  origType,
+  origJsx,
+  origProps,
+}: {
+  readonly origType: unknown;
+  readonly origJsx: JsxFn;
+  readonly origProps: Record<string, unknown>;
+}) {
+  const hub = getLauncherHub();
+  const wsId = useContext(BrowserRenameWsCtx);
+  const [instanceId] = useState(() => {
+    renameModalInstanceSeq += 1;
+    return renameModalInstanceSeq;
+  });
+
+  useEffect(() => {
+    hub.mountedRenameModalIds.add(instanceId);
+    if (wsId) hub.mountedRenameModalWsById.set(instanceId, wsId);
+    return () => {
+      hub.mountedRenameModalIds.delete(instanceId);
+      hub.mountedRenameModalWsById.delete(instanceId);
+    };
+  }, [hub, instanceId, wsId]);
+
+  const pending = useSyncExternalStore(
+    useCallback(
+      (listener: () => void) => {
+        hub.browserRenameModalListeners.add(listener);
+        return () => {
+          hub.browserRenameModalListeners.delete(listener);
+        };
+      },
+      [hub],
+    ),
+    () => hub.pendingBrowserRename,
+    () => hub.pendingBrowserRename,
+  );
+
+  const origVisible = origProps.visible === true;
+  const matchesWorkspace = Boolean(
+    pending &&
+      !origVisible &&
+      ((pending.workspaceId && wsId === pending.workspaceId) ||
+        (!pending.workspaceId &&
+          [...hub.mountedRenameModalIds][hub.mountedRenameModalIds.size - 1] === instanceId) ||
+        (pending.workspaceId &&
+          ![...hub.mountedRenameModalWsById.values()].includes(pending.workspaceId) &&
+          [...hub.mountedRenameModalIds][hub.mountedRenameModalIds.size - 1] === instanceId)),
+  );
+
+  const handleClose = useCallback(() => {
+    setPendingBrowserRename(hub, null);
+  }, [hub]);
+
+  const handleSubmit = useCallback(
+    async (rawNext: string) => {
+      if (!pending || !hub.browserRenameExecutor) return;
+      const trimmed = rawNext.trim();
+      await hub.browserRenameExecutor(pending.browserId, trimmed || null);
+    },
+    [hub, pending],
+  );
+
+  if (matchesWorkspace && pending) {
+    return origJsx(origType, {
+      ...origProps,
+      visible: true,
+      title: "Rename browser tab",
+      initialValue: pending.currentTitle,
+      placeholder: pending.defaultTitle,
+      maxLength: 120,
+      testID: `workspace-tab-rename-modal-browser-${pending.browserId}`,
+      onClose: handleClose,
+      onSubmit: handleSubmit,
+    }) as ReactElement;
+  }
+
+  return origJsx(origType, origProps) as ReactElement;
+}
+
+function BrowserGlobeButtonIcon({
+  size,
+  color,
+}: {
+  readonly size?: number;
+  readonly color?: string;
+}) {
+  const fallbackFg = useSidebarForegroundColor();
+  const resolvedColor =
+    typeof color === "string" && color.trim().length > 0 && color !== "currentColor"
+      ? color
+      : fallbackFg;
+  return createElement(Icon, {
+    icon: "Globe",
+    size: size ?? 16,
+    color: resolvedColor,
+  });
+}
+
+function MobileNewBrowserFooterButton({
+  ButtonComponent,
+  buttonStyle,
+}: {
+  readonly ButtonComponent: ComponentType<Record<string, unknown>>;
+  readonly buttonStyle?: unknown;
+}) {
+  const hub = getLauncherHub();
+  const handlePress = useCallback(() => {
+    const ctx = hub.mobileSwitcherContext;
+    ctx?.close?.();
+    if (!ctx?.workspaceId) return;
+    const workspaceId = ctx.workspaceId;
+    // Wait one tick so the switcher sheet begins closing before opening the remote browser tab.
+    setTimeout(() => {
+      if (hub.browserLaunchBridge) {
+        hub.browserLaunchBridge(workspaceId);
+      } else {
+        hub.browserLaunchFallback?.(workspaceId);
+      }
+    }, 40);
+  }, [hub]);
+
+  return createElement(ButtonComponent, {
+    testID: "workspace-tab-switcher-new-browser",
+    variant: "secondary",
+    leftIcon: BrowserGlobeButtonIcon,
+    style: [buttonStyle, { paddingHorizontal: 10 }],
+    accessibilityLabel: "Browser",
+    onPress: handlePress,
+    children: "Browser",
+  });
+}
+
+/**
+ * Adds "Copy browser id" and "Rename" (matching Paseo's native agent & terminal tab menus) to
+ * both Desktop top-tab right-click menus (`workspace-tab-context-*`) and Mobile Workspace tabs
+ * `...` action sheets (`workspace-tab-menu-*`), and wires browser title/rename overrides.
+ */
+function enhanceBrowserTabCopyIdMenu(
+  hub: LauncherHubState,
+  orig: JsxFn,
+  origJsx: JsxFn,
+  type: unknown,
+  props: Record<string, unknown>,
+  key: unknown,
+): unknown | null {
+  // 0a. WorkspaceTabPresentationResolver for native Desktop browser tabs & Mobile remote-browser tabs.
+  if (
+    type !== BrowserTabPresentationOverride &&
+    props.tab &&
+    props.workspace &&
+    typeof props.children === "function" &&
+    !("registration" in props)
+  ) {
+    const tabObj = asRecord(props.tab);
+    const target = asRecord(tabObj?.target);
+    let browserId: string | null = null;
+    let isRemote = false;
+    if (target?.kind === "browser" && typeof target.browserId === "string" && target.browserId) {
+      browserId = target.browserId;
+    } else if (
+      target?.kind === "plugin" &&
+      target.pluginId === "sidebarly" &&
+      target.panelId === "remote-browser"
+    ) {
+      const params = asRecord(target.params);
+      if (params && typeof params.browserId === "string" && params.browserId) {
+        browserId = params.browserId;
+        isRemote = true;
+      }
+    }
+    if (browserId) {
+      return createElement(BrowserTabPresentationOverride, {
+        ...(key !== undefined ? { key: key as string | number } : {}),
+        origType: type,
+        origJsx: orig,
+        origProps: props,
+        browserId,
+        isRemote,
+      });
+    }
+  }
+
+  // 0b. WorkspaceDialogs inner fragment: supply workspaceId context to WorkspaceTabRenameModal.
+  if (
+    Array.isArray(props.children) &&
+    props.children.length === 2 &&
+    isValidElement(props.children[0]) &&
+    isValidElement(props.children[1])
+  ) {
+    const c0 = asRecord(props.children[0].props);
+    const c1 = asRecord(props.children[1].props);
+    if (
+      c0 &&
+      typeof c0.workspaceId === "string" &&
+      c0.workspaceId.length > 0 &&
+      "onImportedAgent" in c0 &&
+      c1 &&
+      "renamingTab" in c1 &&
+      typeof c1.onSubmit === "function" &&
+      typeof c1.onClose === "function"
+    ) {
+      const wrappedRenameModal = origJsx(BrowserRenameWsCtx.Provider, {
+        value: c0.workspaceId,
+        children: props.children[1],
+      });
+      return orig(
+        type,
+        {
+          ...props,
+          children: [props.children[0], wrappedRenameModal],
+        },
+        key,
+      );
+    }
+  }
+
+  // 0c. AdaptiveRenameModal inside WorkspaceTabRenameModal: host native browser tab rename.
+  if (
+    type !== BrowserRenameAdaptiveModalWrapper &&
+    typeof props.visible === "boolean" &&
+    "initialValue" in props &&
+    props.maxLength === 200 &&
+    typeof props.submitLabel === "string" &&
+    typeof props.onSubmit === "function" &&
+    typeof props.onClose === "function"
+  ) {
+    return createElement(BrowserRenameAdaptiveModalWrapper, {
+      ...(key !== undefined ? { key: key as string | number } : {}),
+      origType: type,
+      origJsx: orig,
+      origProps: props,
+    });
+  }
+
+  // 1. Desktop ContextMenuContent for a workspace tab.
+  if (
+    typeof props.testID === "string" &&
+    props.testID.startsWith("workspace-tab-context-") &&
+    Array.isArray(props.children)
+  ) {
+    const tabId = props.testID.slice("workspace-tab-context-".length);
+    const browserId = resolveBrowserIdForTabId(hub, tabId);
+    if (!browserId) return null;
+
+    const children = props.children as readonly unknown[];
+    const alreadyAdded = children.some((child) => {
+      if (!isValidElement(child)) return false;
+      const entry = asRecord(asRecord(child.props)?.entry);
+      return entry?.key === "copy-browser-id";
+    });
+    if (alreadyAdded) return null;
+
+    let itemRenderer: ComponentType<Record<string, unknown>> | null = null;
+    for (const child of children) {
+      if (!isValidElement(child) || !isReactComponentType(child.type)) continue;
+      const entry = asRecord(asRecord(child.props)?.entry);
+      if (entry && entry.kind === "item" && typeof entry.onSelect === "function") {
+        itemRenderer = child.type;
+        break;
+      }
+    }
+    if (!itemRenderer) return null;
+
+    const targetWsId = hub.browserByTabId.get(tabId)?.workspaceId ?? hub.browserByBrowserId.get(browserId)?.workspaceId ?? null;
+    const copyEntry = {
+      kind: "item",
+      key: "copy-browser-id",
+      label: "Copy browser id",
+      icon: "copy",
+      hint: browserId.slice(0, 7),
+      testID: `${props.testID}-copy-browser-id`,
+      onSelect: () => copyBrowserIdViaHub(hub, browserId),
+    };
+    const renameEntry = {
+      kind: "item",
+      key: "rename-browser",
+      label: "Rename",
+      icon: "pencil",
+      testID: `${props.testID}-rename`,
+      onSelect: () => openNativeBrowserRename(hub, browserId, targetWsId),
+    };
+    const copyEl = createElement(itemRenderer, {
+      key: "sidebarly-copy-browser-id",
+      entry: copyEntry,
+    });
+    const renameEl = createElement(itemRenderer, {
+      key: "sidebarly-rename-browser",
+      entry: renameEntry,
+    });
+    return orig(type, { ...props, children: [copyEl, renameEl, ...children] }, key);
+  }
+
+  // 2. Mobile MobileTabTrailingAccessory `menuEntries` for a workspace tab.
+  if (
+    typeof props.menuTestIDBase === "string" &&
+    props.menuTestIDBase.startsWith("workspace-tab-menu-") &&
+    Array.isArray(props.menuEntries)
+  ) {
+    const tabId = props.menuTestIDBase.slice("workspace-tab-menu-".length);
+    const browserId = resolveBrowserIdForTabId(hub, tabId);
+    if (!browserId) return null;
+
+    const entries = props.menuEntries as readonly unknown[];
+    const alreadyAdded = entries.some((entry) => asRecord(entry)?.key === "copy-browser-id");
+    if (alreadyAdded) return null;
+
+    const targetWsId =
+      hub.browserByTabId.get(tabId)?.workspaceId ??
+      hub.browserByBrowserId.get(browserId)?.workspaceId ??
+      hub.mobileSwitcherContext?.workspaceId ??
+      null;
+
+    const nextEntries = [
+      {
+        kind: "item",
+        key: "copy-browser-id",
+        label: "Copy browser id",
+        icon: "copy",
+        hint: browserId.slice(0, 7),
+        testID: `${props.menuTestIDBase}-copy-browser-id`,
+        onSelect: () => copyBrowserIdViaHub(hub, browserId),
+      },
+      {
+        kind: "item",
+        key: "rename-browser",
+        label: "Rename",
+        icon: "pencil",
+        testID: `${props.menuTestIDBase}-rename`,
+        onSelect: () => {
+          hub.mobileSwitcherContext?.close?.();
+          if (Platform.OS !== "web") {
+            setTimeout(() => openNativeBrowserRename(hub, browserId, targetWsId), 140);
+          } else {
+            openNativeBrowserRename(hub, browserId, targetWsId);
+          }
+        },
+      },
+      { kind: "separator", key: "sidebarly-browser-copy-separator" },
+      ...entries,
+    ];
+    return orig(type, { ...props, menuEntries: nextEntries }, key);
+  }
+
+  return null;
 }
 
 function resolveTerminalTabTarget(
@@ -447,6 +1291,71 @@ function extractTerminalTargetFromTabProps(
 const CLOSE_TAB_CONTAINER_KEYS = ["onCloseTab", "onRequestCloseTab", "onTabClose"] as const;
 const CLOSE_TAB_ITEM_KEYS = ["onClose", "onCloseTab", "onRequestClose", "onClosePress"] as const;
 
+type UnknownCallback = (...args: unknown[]) => unknown;
+const wrappedContainerCloseFns = new WeakMap<Function, Map<string, UnknownCallback>>();
+const wrappedItemCloseFns = new WeakMap<Function, Map<string, UnknownCallback>>();
+
+function getMemoizedContainerCloseHandler(
+  hub: LauncherHubState,
+  origFn: UnknownCallback,
+  wsKey: string | null,
+): UnknownCallback {
+  const cacheKey = wsKey ?? "";
+  let byWs = wrappedContainerCloseFns.get(origFn);
+  if (!byWs) {
+    byWs = new Map();
+    wrappedContainerCloseFns.set(origFn, byWs);
+  }
+  let wrapped = byWs.get(cacheKey);
+  if (!wrapped) {
+    wrapped = (firstArg: unknown, ...restArgs: unknown[]) => {
+      const tabId = extractTabIdFromCloseArg(firstArg);
+      if (tabId) {
+        const termTarget = resolveTerminalTabTarget(hub, tabId, wsKey);
+        if (termTarget && tryKillTerminalTabImmediately(hub, termTarget)) {
+          return;
+        }
+      }
+      return origFn(firstArg, ...restArgs);
+    };
+    byWs.set(cacheKey, wrapped);
+  }
+  return wrapped;
+}
+
+function getMemoizedItemCloseHandler(
+  hub: LauncherHubState,
+  origFn: UnknownCallback,
+  termTarget: TerminalTabTarget,
+): UnknownCallback {
+  const cacheKey = `${termTarget.serverId}:${termTarget.workspaceId}\u0000${termTarget.tabId}\u0000${termTarget.terminalId}`;
+  let byTarget = wrappedItemCloseFns.get(origFn);
+  if (!byTarget) {
+    byTarget = new Map();
+    wrappedItemCloseFns.set(origFn, byTarget);
+  }
+  let wrapped = byTarget.get(cacheKey);
+  if (!wrapped) {
+    wrapped = (firstArg: unknown, ...restArgs: unknown[]) => {
+      const argTabId = extractTabIdFromCloseArg(firstArg);
+      const effectiveTarget =
+        argTabId && argTabId !== termTarget.tabId
+          ? resolveTerminalTabTarget(
+              hub,
+              argTabId,
+              `${termTarget.serverId}:${termTarget.workspaceId}`,
+            )
+          : termTarget;
+      if (effectiveTarget && tryKillTerminalTabImmediately(hub, effectiveTarget)) {
+        return;
+      }
+      return origFn(firstArg, ...restArgs);
+    };
+    byTarget.set(cacheKey, wrapped);
+  }
+  return wrapped;
+}
+
 function isCloseButtonElementProps(props: Record<string, unknown>): boolean {
   if (typeof props.onPress !== "function") return false;
   const a11y = typeof props.accessibilityLabel === "string" ? props.accessibilityLabel : "";
@@ -490,13 +1399,56 @@ function TerminalTabCloseButtonWrapper(rawProps: Record<string, unknown>) {
 }
 
 const TERMINAL_CLOSE_CONFIRM_PHRASE = "Any running process in this terminal will be stopped immediately";
+const UNSAVED_DRAFT_CLOSE_PHRASE =
+  "This tab has changes that have not been saved. Closing it will discard the draft.";
+const ARCHIVE_RUNNING_AGENT_PHRASE =
+  "This agent is still running. Archiving it will stop the agent and close the tab.";
 const autoConfirmedHandlers = new WeakSet<Function>();
+
+/** Returns true strictly while Sidebarly is silently closing a tab triggered by another device. */
+export function isRemoteCloseConfirmBypassActive(): boolean {
+  const hub = getLauncherHub();
+  if (hub.remoteCloseBypassCount <= 0) return false;
+  if (Date.now() >= hub.remoteCloseBypassUntil) {
+    hub.remoteCloseBypassCount = 0;
+    hub.remoteCloseBypassUntil = 0;
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Temporarily auto-confirms Paseo's unsaved-draft / running-agent close alerts ONLY for a remote
+ * cross-device tab close so closing a tab on Mac never blocks or desyncs on Phone (or vice versa).
+ */
+export function beginRemoteCloseConfirmBypass(ttlMs = 3_000): () => void {
+  const hub = getLauncherHub();
+  hub.remoteCloseBypassCount += 1;
+  hub.remoteCloseBypassUntil = Math.max(hub.remoteCloseBypassUntil, Date.now() + ttlMs);
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    clearTimeout(timer);
+    hub.remoteCloseBypassCount = Math.max(0, hub.remoteCloseBypassCount - 1);
+    if (hub.remoteCloseBypassCount === 0) {
+      hub.remoteCloseBypassUntil = 0;
+    }
+  };
+  const timer = setTimeout(release, ttlMs);
+  return release;
+}
 
 function isTerminalCloseConfirmModalProps(props: Record<string, unknown>): (() => void) | null {
   if (props.open === false || props.visible === false) return null;
   const textFields = [props.message, props.description, props.body, props.text, props.subtitle, props.title];
+  const allowRemoteClose = isRemoteCloseConfirmBypassActive();
   const matched = textFields.some(
-    (v) => typeof v === "string" && v.includes(TERMINAL_CLOSE_CONFIRM_PHRASE),
+    (v) =>
+      typeof v === "string" &&
+      (v.includes(TERMINAL_CLOSE_CONFIRM_PHRASE) ||
+        (allowRemoteClose &&
+          (v.includes(UNSAVED_DRAFT_CLOSE_PHRASE) || v.includes(ARCHIVE_RUNNING_AGENT_PHRASE)))),
   );
   if (!matched) return null;
   const confirmFn =
@@ -591,8 +1543,15 @@ function enhanceDesktopTerminalTabClose(
     return null;
   }
 
+  // On native iOS/Android, installNativeTerminalAlertBypass() auto-confirms terminal close via Alert.alert,
+  // letting Paseo's native closeWorkspaceTab handle optimistic layout removal + kill directly without
+  // touching MobileWorkspaceTabSwitcher's memoized onCloseTab or wrapping mobile Close buttons.
+  if (Platform.OS !== "web") {
+    return null;
+  }
+
   // 1. Container level (WorkspaceDesktopTabsRow / WorkspaceTabDragScope / Pane header):
-  // intercept onCloseTab(tabId) for terminal tabs so closing kills immediately without confirmation.
+  // intercept onCloseTab(tabId) for terminal tabs with WeakMap-memoized handlers so React.memo stays intact.
   if (props.workspace && (props.paneId !== undefined || Array.isArray(props.tabs) || Array.isArray(props.uiTabs))) {
     const wsKey = extractWorkspaceKey(props.workspace);
     let patched: Record<string, unknown> | null = null;
@@ -600,16 +1559,7 @@ function enhanceDesktopTerminalTabClose(
       const fn = props[propKey];
       if (typeof fn !== "function") continue;
       if (!patched) patched = { ...props };
-      patched[propKey] = (firstArg: unknown, ...restArgs: unknown[]) => {
-        const tabId = extractTabIdFromCloseArg(firstArg);
-        if (tabId) {
-          const termTarget = resolveTerminalTabTarget(hub, tabId, wsKey);
-          if (termTarget && tryKillTerminalTabImmediately(hub, termTarget)) {
-            return;
-          }
-        }
-        return (fn as (...args: unknown[]) => unknown)(firstArg, ...restArgs);
-      };
+      patched[propKey] = getMemoizedContainerCloseHandler(hub, fn as UnknownCallback, wsKey);
     }
     if (patched) {
       return orig(type, patched, key);
@@ -634,17 +1584,7 @@ function enhanceDesktopTerminalTabClose(
           nextProps = { ...props };
           mutated = true;
         }
-        nextProps[propKey] = (firstArg: unknown, ...restArgs: unknown[]) => {
-          const argTabId = extractTabIdFromCloseArg(firstArg);
-          const effectiveTarget =
-            argTabId && argTabId !== termTarget.tabId
-              ? resolveTerminalTabTarget(hub, argTabId, `${termTarget.serverId}:${termTarget.workspaceId}`)
-              : termTarget;
-          if (effectiveTarget && tryKillTerminalTabImmediately(hub, effectiveTarget)) {
-            return;
-          }
-          return (fn as (...args: unknown[]) => unknown)(firstArg, ...restArgs);
-        };
+        nextProps[propKey] = getMemoizedItemCloseHandler(hub, fn as UnknownCallback, termTarget);
       }
       const inner = orig(type, nextProps, undefined);
       return origJsx(
@@ -761,9 +1701,11 @@ function useResolvedOpenUsage(): (() => void) | null {
 function SidebarlyDesktopUsageIcon({
   FooterIconButton,
   label,
+  usesStringIcon = false,
 }: {
   readonly FooterIconButton: ComponentType<Record<string, unknown>>;
   readonly label: string;
+  readonly usesStringIcon?: boolean;
 }) {
   const openUsage = useResolvedOpenUsage();
   if (!openUsage) return null;
@@ -771,8 +1713,48 @@ function SidebarlyDesktopUsageIcon({
     onPress: openUsage,
     testID: "sidebar-usage-icon",
     label,
-    icon: UsageCircleGaugeIcon,
+    icon: usesStringIcon ? "usage" : UsageCircleGaugeIcon,
   });
+}
+
+function setCapturedMobileToolbarButton(
+  hub: LauncherHubState,
+  component: ComponentType<Record<string, unknown>>,
+): void {
+  if (hub.mobileToolbarButton === component) return;
+  hub.mobileToolbarButton = component;
+  if (hub.toolbarButtonListeners.size === 0) return;
+  setTimeout(() => {
+    for (const listener of hub.toolbarButtonListeners) {
+      try {
+        listener();
+      } catch {
+        // Ignore subscriber errors.
+      }
+    }
+  }, 0);
+}
+
+function useResolvedMobileToolbarButton(
+  explicit?: ComponentType<Record<string, unknown>> | null,
+): ComponentType<Record<string, unknown>> | null {
+  const hub = getLauncherHub();
+  const [captured, setCaptured] = useState<ComponentType<Record<string, unknown>> | null>(
+    () => explicit ?? hub.mobileToolbarButton,
+  );
+  useEffect(() => {
+    if (explicit) {
+      setCaptured(() => explicit);
+      return;
+    }
+    setCaptured(() => hub.mobileToolbarButton);
+    const listener = () => setCaptured(() => hub.mobileToolbarButton);
+    hub.toolbarButtonListeners.add(listener);
+    return () => {
+      hub.toolbarButtonListeners.delete(listener);
+    };
+  }, [explicit, hub]);
+  return explicit ?? captured;
 }
 
 function SidebarlyMobileUsageButton({
@@ -780,15 +1762,16 @@ function SidebarlyMobileUsageButton({
   glyphSize,
   label,
 }: {
-  readonly ToolbarButton: ComponentType<Record<string, unknown>>;
+  readonly ToolbarButton?: ComponentType<Record<string, unknown>> | null;
   readonly glyphSize: number;
   readonly label: string;
 }) {
   const openUsage = useResolvedOpenUsage();
   const fgColor = useSidebarForegroundColor();
-  if (!openUsage) return null;
+  const ResolvedButton = useResolvedMobileToolbarButton(ToolbarButton);
+  if (!openUsage || !ResolvedButton) return null;
   return createElement(
-    ToolbarButton,
+    ResolvedButton,
     {
       size: "floating",
       compact: true,
@@ -852,15 +1835,27 @@ function isBuiltinUsageSidebarItem(item: unknown): boolean {
   return Boolean(rec && rec.kind === "builtin" && rec.id === "usage");
 }
 
-function findDesktopFooterIconButtonType(
+function findDesktopFooterIconButton(
   children: readonly unknown[],
-): ComponentType<Record<string, unknown>> | null {
-  for (const idx of [0, 3, 4, 9]) {
+): {
+  readonly Component: ComponentType<Record<string, unknown>>;
+  readonly usesStringIcon: boolean;
+} | null {
+  for (let idx = 0; idx < children.length; idx += 1) {
     const child = children[idx];
     if (!isValidElement(child) || !isReactComponentType(child.type)) continue;
     const p = asRecord(child.props);
-    if (typeof p?.testID === "string" && p.testID.startsWith("sidebar-") && typeof p.onPress === "function") {
-      return child.type;
+    if (
+      typeof p?.testID === "string" &&
+      p.testID.startsWith("sidebar-") &&
+      p.testID !== "sidebar-hosts-trigger" &&
+      typeof p.onPress === "function" &&
+      "icon" in p
+    ) {
+      return {
+        Component: child.type,
+        usesStringIcon: typeof p.icon === "string",
+      };
     }
   }
   return null;
@@ -868,8 +1863,9 @@ function findDesktopFooterIconButtonType(
 
 /**
  * Turns Paseo's bulky Usage sidebar row into a compact CircleGauge symbol on both Desktop
- * (inline in `sidebar-footer-bottom-line` beside Add project / Hosts / Schedules / Archived)
- * and Mobile (removed from top `PhoneListTopView` and placed inside the bottom floating bar).
+ * (inline in `sidebar-footer-leading-capsule` on Paseo 0.23+ or `sidebar-footer-bottom-line` on
+ * pre-0.23, beside Add project / Hosts / Schedules / Archived) and Mobile (removed from top
+ * `PhoneListTopView` and placed inside the bottom floating bar).
  */
 function enhanceCompactSidebarUsage(
   hub: LauncherHubState,
@@ -880,6 +1876,20 @@ function enhanceCompactSidebarUsage(
   props: Record<string, unknown>,
   key: unknown,
 ): unknown | null {
+  // Capture Paseo's floating ToolbarButton component on mobile (Paseo 0.23+ wraps search/settings in components).
+  if (
+    props.size === "floating" &&
+    props.compact === true &&
+    typeof props.testID === "string" &&
+    (props.testID === "sidebar-search" ||
+      props.testID === "sidebar-settings" ||
+      props.testID === "sidebar-close" ||
+      props.testID === "sidebar-hosts-trigger") &&
+    isReactComponentType(type)
+  ) {
+    setCapturedMobileToolbarButton(hub, type);
+  }
+
   // Capture localized Usage label + openUsage callback if UsageItemButton ever renders.
   if (
     typeof props.label === "string" &&
@@ -937,7 +1947,64 @@ function enhanceCompactSidebarUsage(
     }
   }
 
-  // 3. Desktop sidebar-footer-bottom-line: insert native FooterIconButton CircleGauge symbol.
+  // 3a. Desktop Paseo 0.23.0+ sidebar-footer-leading-capsule: insert CircleGauge at slot 1
+  // (Paseo's own reserved slot right between Add project and Hosts).
+  if (
+    props.testID === "sidebar-footer-leading-capsule" &&
+    Array.isArray(props.children) &&
+    props.children.length >= 6
+  ) {
+    const children = props.children as readonly unknown[];
+    if (children[1] != null || containsTestID(children, "sidebar-usage-icon", 1)) {
+      hub.desktopUsageNeedsOverflow = false;
+      return null;
+    }
+    const footerBtn = findDesktopFooterIconButton(children);
+    if (footerBtn) {
+      hub.desktopUsageNeedsOverflow = false;
+      const nextChildren = [...children];
+      nextChildren[1] = createElement(SidebarlyDesktopUsageIcon, {
+        key: "sidebarly-usage-icon",
+        FooterIconButton: footerBtn.Component,
+        usesStringIcon: footerBtn.usesStringIcon,
+        label: hub.usageLabel,
+      });
+      return orig(type, { ...props, children: nextChildren }, key);
+    }
+    hub.desktopUsageNeedsOverflow = true;
+    return null;
+  }
+
+  // 3a-overflow. Desktop Paseo 0.23.0+ sidebar-footer-trailing-capsule: if leading capsule had
+  // zero inline buttons (ultra-narrow sidebar), place Usage in the overflow menu instead.
+  if (
+    hub.desktopUsageNeedsOverflow &&
+    props.testID === "sidebar-footer-trailing-capsule" &&
+    Array.isArray(props.children) &&
+    props.children.length >= 2
+  ) {
+    const children = props.children as readonly unknown[];
+    const overflowEl = children[1];
+    if (isValidElement(overflowEl)) {
+      const overflowProps = asRecord(overflowEl.props);
+      if (overflowProps && Array.isArray(overflowProps.entries)) {
+        const entries = overflowProps.entries as readonly unknown[];
+        const alreadyInOverflow = entries.some((entry) => {
+          const rec = asRecord(entry);
+          return rec?.kind === "action" && rec.action === "usage";
+        });
+        if (!alreadyInOverflow) {
+          const nextChildren = [...children];
+          nextChildren[1] = cloneElement(overflowEl as ReactElement<Record<string, unknown>>, {
+            entries: [{ kind: "action", action: "usage" }, ...entries],
+          });
+          return orig(type, { ...props, children: nextChildren }, key);
+        }
+      }
+    }
+  }
+
+  // 3b. Desktop pre-0.23 sidebar-footer-bottom-line: insert native FooterIconButton CircleGauge symbol.
   if (
     props.testID === "sidebar-footer-bottom-line" &&
     Array.isArray(props.children) &&
@@ -965,12 +2032,13 @@ function enhanceCompactSidebarUsage(
         return orig(type, { ...props, children: nextChildren }, key);
       }
     }
-    const FooterIconButton = findDesktopFooterIconButtonType(children);
-    if (FooterIconButton) {
+    const footerBtn = findDesktopFooterIconButton(children);
+    if (footerBtn) {
       const nextChildren = [...children];
       nextChildren[1] = createElement(SidebarlyDesktopUsageIcon, {
         key: "sidebarly-usage-icon",
-        FooterIconButton,
+        FooterIconButton: footerBtn.Component,
+        usesStringIcon: footerBtn.usesStringIcon,
         label: hub.usageLabel,
       });
       return orig(type, { ...props, children: nextChildren }, key);
@@ -994,7 +2062,8 @@ function enhanceCompactSidebarUsage(
     return orig(type, { ...props, children: nextChildren }, key);
   }
 
-  // 5. Mobile PhoneFloatingControls FloatingCapsule: place CircleGauge symbol beside Search/Settings/More.
+  // 5. Mobile PhoneFloatingControls FloatingCapsule: place CircleGauge symbol beside Search/Settings/More
+  // (matches both Paseo 0.23+ component wrappers and pre-0.23 direct ToolbarButtons).
   if (
     Array.isArray(props.children) &&
     props.children.length === 3 &&
@@ -1005,17 +2074,24 @@ function enhanceCompactSidebarUsage(
     const c0 = asRecord(props.children[0].props);
     const c1 = asRecord(props.children[1].props);
     const c2 = asRecord(props.children[2].props);
-    if (
+    const isLegacyCapsule =
       c0?.testID === "sidebar-search" &&
       c1?.testID === "sidebar-settings" &&
       typeof c2?.glyphSize === "number" &&
-      isReactComponentType(props.children[0].type)
-    ) {
-      const ToolbarButton = props.children[0].type;
+      isReactComponentType(props.children[0].type);
+    const c2Actions = asRecord(c2?.actions);
+    const isModernCapsule =
+      typeof c1?.onPress === "function" &&
+      c2Actions !== null &&
+      c2Actions.onSettings === c1.onPress &&
+      typeof c2Actions.closeSidebar === "function" &&
+      "place" in (c2 ?? {});
+
+    if (isLegacyCapsule || isModernCapsule) {
       const mobileUsageBtn = createElement(SidebarlyMobileUsageButton, {
         key: "sidebarly-mobile-usage-icon",
-        ToolbarButton,
-        glyphSize: c2.glyphSize,
+        ToolbarButton: isLegacyCapsule ? (props.children[0].type as ComponentType<Record<string, unknown>>) : null,
+        glyphSize: isLegacyCapsule && typeof c2?.glyphSize === "number" ? c2.glyphSize : 20,
         label: hub.usageLabel,
       });
       return orig(
@@ -1058,7 +2134,13 @@ function installNativeTerminalAlertBypass(): () => void {
     state = { orig, refs: 0 };
     try {
       Alert.alert = (title, message, buttons, options) => {
-        if (typeof message === "string" && message.includes(TERMINAL_CLOSE_CONFIRM_PHRASE)) {
+        const shouldAutoConfirm =
+          typeof message === "string" &&
+          (message.includes(TERMINAL_CLOSE_CONFIRM_PHRASE) ||
+            (isRemoteCloseConfirmBypassActive() &&
+              (message.includes(UNSAVED_DRAFT_CLOSE_PHRASE) ||
+                message.includes(ARCHIVE_RUNNING_AGENT_PHRASE))));
+        if (shouldAutoConfirm) {
           const confirmBtn = Array.isArray(buttons)
             ? (buttons.find((b) => b.style === "destructive") ??
               buttons.find((b) => b.style !== "cancel"))
@@ -1101,7 +2183,7 @@ function isWorkspaceLauncher(value: unknown): value is WorkspaceLauncherLike {
     rec &&
       typeof rec.launch === "function" &&
       typeof rec.showBrowser === "boolean" &&
-      typeof rec.terminalDisabled === "boolean",
+      (typeof rec.terminalDisabled === "boolean" || typeof rec.showChanges === "boolean"),
   );
 }
 
@@ -1303,6 +2385,32 @@ export function subscribeWorkspaceLauncherReady(
   };
 }
 
+/**
+ * Fires when Paseo renders draft tabs with their authoritative `target.draftId` mapping.
+ */
+export function subscribeObservedDraftTabs(
+  onObserved: (internalWsKey: string) => void,
+): () => void {
+  const hub = getLauncherHub();
+  hub.draftObservedListeners.add(onObserved);
+  return () => {
+    hub.draftObservedListeners.delete(onObserved);
+  };
+}
+
+function notifyDraftTabsObserved(hub: LauncherHubState, wsKey: string): void {
+  if (hub.draftObservedListeners.size === 0) return;
+  setTimeout(() => {
+    for (const listener of hub.draftObservedListeners) {
+      try {
+        listener(wsKey);
+      } catch {
+        // Ignore subscriber errors.
+      }
+    }
+  }, 0);
+}
+
 function recordObservedDraftTabs(wsKey: string, rawTabs: readonly unknown[]): void {
   const hub = getLauncherHub();
   let byTab = hub.draftIdByTabIdByWsKey.get(wsKey);
@@ -1316,6 +2424,7 @@ function recordObservedDraftTabs(wsKey: string, rawTabs: readonly unknown[]): vo
     setBounded(hub.tabIdByDraftIdByWsKey, wsKey, byDraft);
   }
 
+  let changed = false;
   const seenTabs = new Set<string>();
   for (const raw of rawTabs) {
     const rec = asRecord(raw);
@@ -1325,15 +2434,29 @@ function recordObservedDraftTabs(wsKey: string, rawTabs: readonly unknown[]): vo
     if (!tabId || !target || target.kind !== "draft") continue;
     const draftId = typeof target.draftId === "string" && target.draftId ? target.draftId : tabId;
     seenTabs.add(tabId);
+    if (byTab.get(tabId) !== draftId || byDraft.get(draftId) !== tabId) {
+      changed = true;
+    }
     byTab.set(tabId, draftId);
     byDraft.set(draftId, tabId);
   }
   for (const [tabId, draftId] of [...byTab.entries()]) {
     if (!seenTabs.has(tabId)) {
+      changed = true;
       byTab.delete(tabId);
       if (byDraft.get(draftId) === tabId) byDraft.delete(draftId);
     }
   }
+  if (changed) notifyDraftTabsObserved(hub, wsKey);
+}
+
+export function hasObservedDraftIdForTab(wsKeyOrId: string, tabId: string): boolean {
+  const hub = getLauncherHub();
+  const resolved = resolveTrackedInternalKey(hub, wsKeyOrId);
+  return Boolean(
+    hub.draftIdByTabIdByWsKey.get(resolved)?.has(tabId) ||
+      hub.draftIdByTabIdByWsKey.get(wsKeyOrId)?.has(tabId),
+  );
 }
 
 export function getDraftIdForTabId(wsKeyOrId: string, tabId: string): string {
@@ -1421,6 +2544,59 @@ export function tryLaunchWorkspaceDraftWithId(
     launcher.launch(
       { kind: "target", target: { kind: "draft", draftId } },
       { kind: "open", ...(targetPaneId ? { paneId: targetPaneId } : {}) },
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Opens an agent tab via Paseo's native workspace launcher WITHOUT setting `pin: true`
+ * (unlike `workspaceLayout.open()`, which pins the agent in `pinnedAgentIdsByWorkspace` and
+ * prevents Paseo's reconciler from ever pruning it if later archived or deleted).
+ */
+export function tryLaunchWorkspaceAgentTab(
+  wsKeyOrId: string,
+  agentId: string,
+  options?: { readonly paneId?: string },
+): boolean {
+  const hub = getLauncherHub();
+  const resolved = resolveTrackedInternalKey(hub, wsKeyOrId);
+  const launcher = hub.launchersByWsKey.get(resolved) ?? hub.launchersByWsKey.get(wsKeyOrId);
+  if (!launcher) return false;
+  const targetPaneId =
+    options?.paneId ||
+    hub.mainPaneIdByWsKey.get(resolved) ||
+    hub.mainPaneIdByWsKey.get(wsKeyOrId) ||
+    undefined;
+  try {
+    launcher.launch(
+      { kind: "target", target: { kind: "agent", agentId } },
+      { kind: "open", ...(targetPaneId ? { paneId: targetPaneId } : {}) },
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Replaces an existing draft tab in-place with an empty `new_tab` target before closing it so
+ * Paseo closes the tab silently with zero "Unsaved changes" dialog on Electron, Web, iOS, and Android.
+ */
+export function tryReplaceWorkspaceTabWithNewTab(
+  wsKeyOrId: string,
+  tabId: string,
+): boolean {
+  const hub = getLauncherHub();
+  const resolved = resolveTrackedInternalKey(hub, wsKeyOrId);
+  const launcher = hub.launchersByWsKey.get(resolved) ?? hub.launchersByWsKey.get(wsKeyOrId);
+  if (!launcher) return false;
+  try {
+    launcher.launch(
+      { kind: "target", target: { kind: "new_tab" } },
+      { kind: "replace", tabId },
     );
     return true;
   } catch {
@@ -1576,6 +2752,18 @@ function observePaseoWorkspaceProps(hub: LauncherHubState, props: Record<string,
     const wsKey = extractWorkspaceKey(props.workspace);
     if (wsKey) {
       recordObservedWorkspaceKey(hub, wsKey);
+      const parsedWs = splitInternalWorkspaceKey(wsKey);
+      if (parsedWs) {
+        const onOpenChange =
+          typeof props.onOpenChange === "function"
+            ? (props.onOpenChange as (open: boolean) => void)
+            : null;
+        hub.mobileSwitcherContext = {
+          wsKey,
+          workspaceId: parsedWs.workspaceId,
+          close: onOpenChange ? () => onOpenChange(false) : null,
+        };
+      }
       setBounded(hub.draftOpenersByWsKey, wsKey, props.onCreateDraftTab as DraftTabOpener);
       if (Array.isArray(props.tabs)) {
         const rawPaneId = typeof props.paneId === "string" ? props.paneId : "";
@@ -1589,20 +2777,37 @@ function observePaseoWorkspaceProps(hub: LauncherHubState, props: Record<string,
     }
   }
 
-  // 2. WorkspaceScreen launcher host: carries workspaceKey + launcher.launch on every platform.
+  // 2. WorkspaceScreen launcher host:
+  // - Paseo <0.23 passes `{ workspaceKey, tabIds, launcher }` together.
+  // - Paseo 0.23.0+ renders `<WorkspaceComposerEditingSessionsProvider workspaceKey tabIds><NewTabLauncherProvider value={launcher} /></...>`.
   if (
     typeof props.workspaceKey === "string" &&
     props.workspaceKey.length > 0 &&
-    Array.isArray(props.tabIds) &&
-    isWorkspaceLauncher(props.launcher)
+    Array.isArray(props.tabIds)
   ) {
-    recordObservedWorkspaceKey(hub, props.workspaceKey);
-    const hadLauncher = hub.launchersByWsKey.has(props.workspaceKey);
-    setBounded(hub.launchersByWsKey, props.workspaceKey, props.launcher);
+    let resolvedLauncher: WorkspaceLauncherLike | null = null;
+    if (isWorkspaceLauncher(props.launcher)) {
+      resolvedLauncher = props.launcher;
+    } else if (isValidElement(props.children)) {
+      const childValue = asRecord(props.children.props)?.value;
+      if (isWorkspaceLauncher(childValue)) {
+        resolvedLauncher = childValue;
+      }
+    }
+    if (resolvedLauncher) {
+      recordObservedWorkspaceKey(hub, props.workspaceKey);
+      const hadLauncher = hub.launchersByWsKey.has(props.workspaceKey);
+      setBounded(hub.launchersByWsKey, props.workspaceKey, resolvedLauncher);
+      hub.lastLauncher = resolvedLauncher;
+      flushPendingIfMatched(hub, props.workspaceKey);
+      if (!hadLauncher) notifyLauncherReady(hub, props.workspaceKey);
+      return;
+    }
+  }
+
+  // 2b. WorkspacePanelSurface (Paseo 0.23.0+): carries launcher + uiTabs.
+  if (isWorkspaceLauncher(props.launcher) && Array.isArray(props.uiTabs)) {
     hub.lastLauncher = props.launcher;
-    flushPendingIfMatched(hub, props.workspaceKey);
-    if (!hadLauncher) notifyLauncherReady(hub, props.workspaceKey);
-    return;
   }
 
   // 3. WorkspaceTabDragScope: carries atomic onReorderTabsInPane(paneId, tabIds), layout, and uiTabs.
@@ -1681,11 +2886,25 @@ function containsWorkspaceTabSwitcherFooter(node: unknown, depth = 0): boolean {
   return containsWorkspaceTabSwitcherFooter(props.children, depth + 1);
 }
 
+function containsWorkspaceTabMenuSheet(node: unknown, depth = 0): boolean {
+  if (depth > 2 || !node) return false;
+  if (Array.isArray(node)) {
+    return node.some((child) => containsWorkspaceTabMenuSheet(child, depth + 1));
+  }
+  if (!isValidElement(node)) return false;
+  const props = asRecord(node.props);
+  if (!props) return false;
+  if (typeof props.testID === "string" && props.testID.startsWith("workspace-tab-menu-")) {
+    return true;
+  }
+  return containsWorkspaceTabMenuSheet(props.children, depth + 1);
+}
+
 /**
  * Enhances Paseo's mobile Workspace tabs sheet ONLY on touch devices (never on macOS/desktop):
  * adds a vertical drag handle symbol beside `...` on each tab row, disables content-panning dismiss
- * on the Workspace tabs sheet (top handle & backdrop still dismiss), and locks sheet scrolling
- * strictly while a tab drag handle is held.
+ * on the Workspace tabs sheet and its per-tab action menu sheet (top handle & backdrop still dismiss),
+ * and locks sheet scrolling strictly while a tab drag handle is held.
  */
 function enhanceMobileNativeTabElement(
   orig: JsxFn,
@@ -1735,6 +2954,46 @@ function enhanceMobileNativeTabElement(
     }
   }
 
+  // A2. Mobile Workspace tabs footer (`[New agent] [New terminal]`): append a compact "Browser" button
+  // so mobile users can open a new Mac-backed browser tab directly from the topbar tab switcher.
+  if (
+    Array.isArray(props.children) &&
+    props.children.length === 2 &&
+    isValidElement(props.children[0]) &&
+    isValidElement(props.children[1])
+  ) {
+    const c0 = asRecord(props.children[0].props);
+    const c1 = asRecord(props.children[1].props);
+    if (
+      c0?.testID === "workspace-tab-switcher-new-agent" &&
+      c1?.testID === "workspace-tab-switcher-new-terminal" &&
+      isReactComponentType(props.children[0].type)
+    ) {
+      const browserBtn = createElement(MobileNewBrowserFooterButton, {
+        key: "sidebarly-new-browser-footer",
+        ButtonComponent: props.children[0].type,
+        buttonStyle: c0.style,
+      });
+      const compactBtn0 = cloneElement(props.children[0] as ReactElement<Record<string, unknown>>, {
+        style: [c0.style, { paddingHorizontal: 10 }],
+        children: "Agent",
+      });
+      const compactBtn1 = cloneElement(props.children[1] as ReactElement<Record<string, unknown>>, {
+        style: [c1.style, { paddingHorizontal: 10 }],
+        children: "Terminal",
+      });
+      return orig(
+        type,
+        {
+          ...props,
+          style: [props.style, { paddingHorizontal: 14, gap: 8 }],
+          children: [compactBtn0, compactBtn1, browserBtn],
+        },
+        key,
+      );
+    }
+  }
+
   // B. Combobox mobile sheet body container hosting BottomSheetScrollView for Workspace tabs.
   if (
     props.footer &&
@@ -1761,6 +3020,18 @@ function enhanceMobileNativeTabElement(
     return orig(type, { ...props, enableContentPanningGesture: false }, key);
   }
 
+  // D. IsolatedBottomSheetModal hosting a mobile workspace tab action menu (`workspace-tab-menu-*`):
+  // disable body content panning so BottomSheetDraggableView's zero-threshold Gesture.Pan() on
+  // Android never cancels RN Pressable taps on "Close" or other menu items (handle bar & backdrop
+  // still dismiss, and dynamic sizing + scrolling stay unlocked).
+  if (
+    props.enablePanDownToClose === true &&
+    props.enableContentPanningGesture === true &&
+    containsWorkspaceTabMenuSheet(props.children)
+  ) {
+    return orig(type, { ...props, enableContentPanningGesture: false }, key);
+  }
+
   return null;
 }
 
@@ -1781,7 +3052,7 @@ export function installWorkspaceLauncher(client?: PluginClientContext): () => vo
       .catch(() => undefined);
   }
 
-  const stopConfirmBypass = installTerminalConfirmBypass();
+  const stopConfirmBypass = installTerminalConfirmBypass(isRemoteCloseConfirmBypassActive);
   const stopNativeAlertBypass = installNativeTerminalAlertBypass();
   const stopDomCloseInterceptor = installTerminalTabCloseDomInterceptor((terminalId) => {
     const target = hub.terminalByTerminalId.get(terminalId) ?? {
@@ -1792,7 +3063,10 @@ export function installWorkspaceLauncher(client?: PluginClientContext): () => vo
     };
     return tryKillTerminalTabImmediately(hub, target);
   });
-  const stopDomUsageSync = installCompactUsageDomSync(() => hub.sidebarThemeColors);
+  const stopDomUsageSync = installCompactUsageDomSync(
+    () => hub.sidebarThemeColors,
+    () => hub.lastOpenUsage,
+  );
 
   const stopBase = () => {
     stopDomUsageSync();
@@ -1838,6 +3112,8 @@ export function installWorkspaceLauncher(client?: PluginClientContext): () => vo
             key,
           );
           if (compactUsage !== null) return compactUsage;
+          const browserCopyMenu = enhanceBrowserTabCopyIdMenu(hub, orig, origJsx, type, props, key);
+          if (browserCopyMenu !== null) return browserCopyMenu;
           const termClose = enhanceDesktopTerminalTabClose(hub, orig, origJsx, type, props, key);
           if (termClose !== null) return termClose;
           const enhanced = enhanceMobileNativeTabElement(orig, type, props, key);

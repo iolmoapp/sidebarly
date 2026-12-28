@@ -251,9 +251,173 @@ export const agentSyncEventSchema = z.object({
   workspaceId: z.string(),
   agentId: z.string().min(1),
   isSubagent: z.boolean().optional(),
+  wasUnarchived: z.boolean().optional(),
 });
 
 export type AgentSyncEvent = z.infer<typeof agentSyncEventSchema>;
+
+export const openDraftSnapshotSchema = z.object({
+  workspaceId: z.string(),
+  draftId: z.string().min(1),
+  title: z.string().optional(),
+});
+
+export type OpenDraftSnapshot = z.infer<typeof openDraftSnapshotSchema>;
+
+export const closedDraftSnapshotSchema = z.object({
+  workspaceId: z.string(),
+  draftId: z.string().min(1),
+});
+
+export type ClosedDraftSnapshot = z.infer<typeof closedDraftSnapshotSchema>;
+
+export const browserTabSnapshotSchema = z.object({
+  browserId: z.string().min(1),
+  workspaceId: z.string().min(1),
+  tabId: z.string().optional(),
+  url: z.string(),
+  title: z.string(),
+  customTitle: z.string().optional(),
+  isActive: z.boolean().optional(),
+  isLoading: z.boolean().optional(),
+  canGoBack: z.boolean().optional(),
+  canGoForward: z.boolean().optional(),
+});
+
+export type BrowserTabSnapshot = z.infer<typeof browserTabSnapshotSchema>;
+
+export const browserCommandInputSchema = z.discriminatedUnion("command", [
+  z.object({ command: z.literal("list_tabs") }),
+  z.object({
+    command: z.literal("new_tab"),
+    workspaceId: z.string().min(1),
+    url: z.string().optional(),
+  }),
+  z.object({
+    command: z.literal("close_tab"),
+    workspaceId: z.string().optional(),
+    browserId: z.string().min(1),
+  }),
+  z.object({
+    command: z.literal("navigate"),
+    workspaceId: z.string().optional(),
+    browserId: z.string().min(1),
+    url: z.string().min(1),
+  }),
+  z.object({
+    command: z.literal("back"),
+    workspaceId: z.string().optional(),
+    browserId: z.string().min(1),
+  }),
+  z.object({
+    command: z.literal("forward"),
+    workspaceId: z.string().optional(),
+    browserId: z.string().min(1),
+  }),
+  z.object({
+    command: z.literal("reload"),
+    workspaceId: z.string().optional(),
+    browserId: z.string().min(1),
+  }),
+  z.object({
+    command: z.literal("screenshot"),
+    workspaceId: z.string().optional(),
+    browserId: z.string().min(1),
+  }),
+  z.object({
+    command: z.literal("tap"),
+    workspaceId: z.string().optional(),
+    browserId: z.string().min(1),
+    nx: z.number().min(0).max(1),
+    ny: z.number().min(0).max(1),
+  }),
+  z.object({
+    command: z.literal("scroll"),
+    workspaceId: z.string().optional(),
+    browserId: z.string().min(1),
+    deltaX: z.number(),
+    deltaY: z.number(),
+  }),
+  z.object({
+    command: z.literal("type"),
+    workspaceId: z.string().optional(),
+    browserId: z.string().min(1),
+    text: z.string(),
+  }),
+  z.object({
+    command: z.literal("keypress"),
+    workspaceId: z.string().optional(),
+    browserId: z.string().min(1),
+    key: z.string().min(1),
+  }),
+]);
+
+export type BrowserCommandInput = z.infer<typeof browserCommandInputSchema>;
+
+export const browserCommandResultSchema = z.object({
+  ok: z.boolean(),
+  error: z.string().optional(),
+  browserId: z.string().optional(),
+  workspaceId: z.string().optional(),
+  url: z.string().optional(),
+  title: z.string().optional(),
+  customTitle: z.string().nullable().optional(),
+  isLoading: z.boolean().optional(),
+  canGoBack: z.boolean().optional(),
+  canGoForward: z.boolean().optional(),
+  tabs: z.array(browserTabSnapshotSchema).optional(),
+  mimeType: z.string().optional(),
+  dataBase64: z.string().optional(),
+  width: z.number().optional(),
+  height: z.number().optional(),
+  editable: z.boolean().optional(),
+});
+
+export type BrowserCommandResult = z.infer<typeof browserCommandResultSchema>;
+
+export const renameBrowserRpc = defineRpc({
+  name: "sidebarly.browser.rename",
+  input: z.object({
+    browserId: z.string().min(1),
+    title: z.string().max(120).nullable(),
+  }),
+  output: z.object({ ok: z.literal(true) }),
+});
+
+export const syncBrowserTabsRpc = defineRpc({
+  name: "sidebarly.browser.sync",
+  input: z.object({
+    clientId: z.string().min(1),
+    tabs: z.array(browserTabSnapshotSchema),
+  }),
+  output: z.object({ ok: z.literal(true) }),
+});
+
+export const browserRemoteCommandRpc = defineRpc({
+  name: "sidebarly.browser.command",
+  input: browserCommandInputSchema,
+  output: browserCommandResultSchema,
+});
+
+export const browserHostCommandResultRpc = defineRpc({
+  name: "sidebarly.browser.command_result",
+  input: z.object({
+    requestId: z.string().min(1),
+    result: browserCommandResultSchema,
+  }),
+  output: z.object({ ok: z.literal(true) }),
+});
+
+export const browserHostCommandSub = defineSubscription({
+  name: "sidebarly.browser.host_commands",
+  input: z.object({
+    clientId: z.string().min(1),
+  }),
+  event: z.object({
+    requestId: z.string().min(1),
+    payload: browserCommandInputSchema,
+  }),
+});
 
 export const syncDraftTabRpc = defineRpc({
   name: "sidebarly.draft.sync",
@@ -275,5 +439,10 @@ export const archivedChangedSub = defineSubscription({
     promptUpdates: z.record(z.string(), z.string()).optional(),
     draftEvent: draftSyncEventSchema.optional(),
     agentEvent: agentSyncEventSchema.optional(),
+    activeAgentIdsSnapshot: z.array(z.string()).optional(),
+    openDraftsSnapshot: z.array(openDraftSnapshotSchema).optional(),
+    closedDraftsSnapshot: z.array(closedDraftSnapshotSchema).optional(),
+    browserTabsSnapshot: z.array(browserTabSnapshotSchema).optional(),
+    browserHostOnline: z.boolean().optional(),
   }),
 });

@@ -160,9 +160,9 @@ export function resolveWorkspaceNewTabMenu(
 ): { readonly items: readonly NewTabMenuItem[]; readonly showHistorySeparator: boolean } {
   const isNativeMobile = Platform.OS !== "web";
 
-  let items = rawItems
-    .filter((item) => !(isNativeMobile && item.id === "tab:browser"))
-    .map((item) => (isNativeMobile && item.shortcut ? { ...item, shortcut: null } : item));
+  let items = rawItems.map((item) =>
+    isNativeMobile && item.shortcut ? { ...item, shortcut: null } : item,
+  );
 
   if (pillsState && pillsState.active && pillsState.loaded && pillsState.enabled) {
     const hiddenSet = new Set(pillsState.hiddenIds.map(normalizeId));

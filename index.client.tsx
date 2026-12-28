@@ -3,8 +3,16 @@ import type {
   PluginScreenProps,
   PluginSidebarViewProps,
   PluginSurfaceProps,
+  PluginWorkspacePanelProps,
 } from "@getpaseo/plugin/client";
+import { startBrowserSync } from "./client/browser-sync";
 import { startCrossDeviceSync } from "./client/cross-device-sync";
+import {
+  REMOTE_BROWSER_PANEL_ID,
+  RemoteBrowserPanel,
+  remoteBrowserPanelParamsSchema,
+  type RemoteBrowserPanelParams,
+} from "./client/remote-browser-panel";
 import { SIDEBARLY_VIEW_ID, SidebarlySettingsScreen } from "./client/settings-screen";
 import {
   FOCUS_SEARCH_ACTION_ID,
@@ -18,6 +26,7 @@ export default function contribute(client: PluginClientContext) {
   const hostContext = extractHostContext(client);
   const stopWorkspaceLauncher = installWorkspaceLauncher(client);
   const stopCrossDeviceSync = startCrossDeviceSync(client);
+  const stopBrowserSync = startBrowserSync(client);
 
   function BoundSidebarView(props: PluginSidebarViewProps) {
     return (
@@ -35,9 +44,26 @@ export default function contribute(client: PluginClientContext) {
     );
   }
 
+  function BoundRemoteBrowserPanel(props: PluginWorkspacePanelProps<RemoteBrowserPanelParams>) {
+    return (
+      <SidebarlyHostContext.Provider value={hostContext}>
+        <RemoteBrowserPanel {...props} />
+      </SidebarlyHostContext.Provider>
+    );
+  }
+
   const cleanups = [
+    stopBrowserSync,
     stopCrossDeviceSync,
     stopWorkspaceLauncher,
+    client.addWorkspacePanel({
+      id: REMOTE_BROWSER_PANEL_ID,
+      title: "Browser",
+      icon: "Globe",
+      params: remoteBrowserPanelParamsSchema,
+      identity: (p) => p.browserId,
+      Component: BoundRemoteBrowserPanel,
+    }),
     client.addSidebarView({
       id: SIDEBARLY_VIEW_ID,
       title: "Sidebarly",

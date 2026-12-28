@@ -1,6 +1,11 @@
 import { cloneElement, useEffect, useState, type ReactElement, type ReactNode } from "react";
 import { Pressable, View } from "react-native";
-import { tabItemKeyForAgent, tabItemKeyForDraft, tabItemKeyForTerminal } from "./tab-order";
+import {
+  tabItemKeyForAgent,
+  tabItemKeyForBrowser,
+  tabItemKeyForDraft,
+  tabItemKeyForTerminal,
+} from "./tab-order";
 import { TouchDragHandle, TouchDragStore, type TouchDragVisualState } from "./touch-drag";
 
 export interface MobileSwitcherTabSnapshot {
@@ -94,7 +99,15 @@ export function extractMobileTabItemKey(tab: unknown): string | null {
   const tabId = typeof rec.tabId === "string" ? rec.tabId : null;
   const target =
     rec.target && typeof rec.target === "object"
-      ? (rec.target as { kind?: unknown; agentId?: unknown; terminalId?: unknown })
+      ? (rec.target as {
+          kind?: unknown;
+          agentId?: unknown;
+          terminalId?: unknown;
+          browserId?: unknown;
+          pluginId?: unknown;
+          panelId?: unknown;
+          params?: Record<string, unknown>;
+        })
       : null;
   if (!target || typeof target.kind !== "string") return null;
   if (target.kind === "agent" && typeof target.agentId === "string" && target.agentId) {
@@ -102,6 +115,18 @@ export function extractMobileTabItemKey(tab: unknown): string | null {
   }
   if (target.kind === "terminal" && typeof target.terminalId === "string" && target.terminalId) {
     return tabItemKeyForTerminal(target.terminalId);
+  }
+  if (target.kind === "browser" && typeof target.browserId === "string" && target.browserId) {
+    return tabItemKeyForBrowser(target.browserId);
+  }
+  if (
+    target.kind === "plugin" &&
+    target.pluginId === "sidebarly" &&
+    target.panelId === "remote-browser" &&
+    typeof target.params?.browserId === "string" &&
+    target.params.browserId
+  ) {
+    return tabItemKeyForBrowser(target.params.browserId);
   }
   if (target.kind === "draft" && tabId) {
     return tabItemKeyForDraft(tabId);
@@ -149,7 +174,7 @@ export function lookupMobileSwitcherTab(
   const meta = hub.tabMetaByTabId.get(tabId);
   if (!meta) return null;
   const snapshot = hub.snapshotByWsKey.get(meta.wsKey);
-  if (!snapshot || snapshot.tabs.length < 2) return null;
+  if (!snapshot || snapshot.tabs.length === 0) return null;
   return {
     wsKey: snapshot.wsKey,
     paneId: snapshot.paneId,
@@ -331,7 +356,7 @@ export function MobileNativeTabTrailing({
   };
 
   return (
-    <View style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
       {isPinned && itemKey && bridge ? (
         <Pressable
           accessibilityRole="button"
@@ -359,6 +384,7 @@ export function MobileNativeTabTrailing({
           orderedKeys={orderedTabIds}
           rowGap={4}
           defaultRowHeight={46}
+          hitSlop={{ top: 6, bottom: 6, left: 2, right: 6 }}
           color={muted}
           activeColor={accent}
           isDragging={isDragging}

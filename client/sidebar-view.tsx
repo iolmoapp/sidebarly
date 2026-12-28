@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Platform, Pressable, Text, View, type TextInput as NativeTextInput } from "react-native";
+import { Linking, Platform, Pressable, Text, View, type TextInput as NativeTextInput } from "react-native";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   useActionHandler,
@@ -35,6 +35,7 @@ import {
 } from "../shared/activity";
 import {
   archivedChangedSub,
+  browserRemoteCommandRpc,
   deleteAgentRpc,
   deleteProjectRpc,
   deleteWorkspaceRpc,
@@ -77,6 +78,7 @@ import {
   computeSyncedOrder,
   sortTabItemsByRule,
   tabItemKeyForAgent,
+  tabItemKeyForBrowser,
   tabItemKeyForDraft,
   tabItemKeyForTerminal,
   useWorkspaceTabSync,
@@ -94,6 +96,7 @@ import {
   ArchivedProjectHeaderRow,
   ArchivedSessionRow,
   ArchivedWorkspaceRow,
+  BrowserRow,
   DraftTabRow,
   DropIndicator,
   ProjectHeaderRow,
@@ -113,14 +116,26 @@ import {
 import { resolveWorkspaceNewTabMenu, useLivePillsNewTabMenu } from "./pills-sync";
 import { TouchDragHandle, TouchDragStore, isTouchDevice } from "./touch-drag";
 import {
+  isElectronDesktopRuntime,
   triggerWorkspaceNewTabShortcut,
   webDragContainerProps,
   webDragHandleProps,
   type SidebarDragVisualState,
 } from "./web";
 import {
+  formatBrowserDefaultTitle,
+  markBrowserTabClosedBySidebar,
+  markBrowserTabLaunching,
+  removeLocalBrowserTabOptimistic,
+  renameBrowserTabRemote,
+  useSyncedBrowserState,
+  type BrowserTabEntry,
+} from "./browser-sync";
+import { REMOTE_BROWSER_PANEL_ID } from "./remote-browser-panel";
+import {
   dismissPendingRemoteDraft,
   markPendingRemoteDraftFocus,
+  openUnarchivedAgentUnpinned,
   usePendingRemoteDrafts,
 } from "./cross-device-sync";
 import {
@@ -128,8 +143,12 @@ import {
   getDraftIdForTabId,
   hasPendingWorkspaceNewTabLaunch,
   queueWorkspaceNewTabLaunch,
+  registerBrowserCopyIdBridge,
+  registerBrowserLaunchBridge,
+  registerBrowserRenameBridge,
   registerSidebarThemeColors,
   registerTerminalKillBridge,
+  registerWorkspaceOpenBridge,
   tryLaunchWorkspaceNewTab,
 } from "./workspace-launcher";
 import {
@@ -157,6 +176,7 @@ const PROJECT_DRAG_SCOPE = "proj:root";
 const KEY_SEP = "\u0000";
 const EMPTY_TERM_ENTRIES: readonly TerminalEntry[] = [];
 const EMPTY_DRAFT_ENTRIES: readonly DraftTabEntry[] = [];
+const EMPTY_BROWSER_ENTRIES: readonly BrowserTabEntry[] = [];
 const EMPTY_WS_PINS: WorkspaceManualTabPins = {};
 const ARCHIVED_WS_PAGE_SIZE = 25;
 const CONTENT_SEARCH_DEBOUNCE_MS = 200;
@@ -189,6 +209,12 @@ type UnifiedRow =
       readonly kind: "draft";
       readonly itemKey: string;
       readonly draft: DraftTabEntry;
+      readonly depth: 2;
+    }
+  | {
+      readonly kind: "browser";
+      readonly itemKey: string;
+      readonly browser: BrowserTabEntry;
       readonly depth: 2;
     };
 
@@ -351,6 +377,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
   const searchContent = useRpc(searchContentRpc);
   const getNewTabMenu = useRpc(getNewTabMenuRpc);
   const launchTerminal = useRpc(launchTerminalRpc);
+  const browserRemoteCommand = useRpc(browserRemoteCommandRpc);
 
   const p = useMemo(() => buildPalette(theme), [theme]);
   const g = useMemo(
@@ -660,12 +687,22 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     focusedTab?.panelId === "paseo/terminal" ? focusedTab.terminalId : null;
   const activeDraftTabId =
     focusedTab?.panelId === "paseo/draft" ? focusedTab.tabId : null;
+  const activeBrowserId =
+    focusedTab &&
+    (focusedTab.panelId === "paseo/browser" ||
+      focusedTab.panelId === "sidebarly/remote-browser" ||
+      focusedTab.panelId.endsWith("/remote-browser"))
+      ? focusedTab.browserId
+      : null;
   const activeNonSessionTab =
     focusedTab !== null &&
     focusedTab.panelId !== "paseo/agent" &&
     focusedTab.panelId !== "paseo/terminal";
   const activeAgentKey =
-    activeTerminalId !== null || activeDraftTabId !== null || activeNonSessionTab
+    activeTerminalId !== null ||
+    activeDraftTabId !== null ||
+    activeBrowserId !== null ||
+    activeNonSessionTab
       ? null
       : (active.agent?.key ?? null);
 
@@ -1108,6 +1145,65 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
 
   const localDraftsByWs = useWorkspaceDraftTabs(draftTrackedWorkspaces);
   const pendingRemoteDraftsByWsId = usePendingRemoteDrafts();
+  const syncedBrowserState = useSyncedBrowserState();
+
+  const allBrowsersByWs = useMemo(() => {
+    if (syncedBrowserState.tabs.length === 0) {
+      return new Map<string, readonly BrowserTabEntry[]>();
+    }
+    const byWs = new Map<string, BrowserTabEntry[]>();
+    for (const tab of syncedBrowserState.tabs) {
+      const wsRef = activeWorkspaceRefById.get(tab.workspaceId);
+      if (!wsRef || (ownHostId && wsRef.hostId !== ownHostId)) continue;
+      const list = byWs.get(wsRef.key) ?? [];
+      list.push(tab);
+      byWs.set(wsRef.key, list);
+    }
+    return byWs as ReadonlyMap<string, readonly BrowserTabEntry[]>;
+  }, [syncedBrowserState.tabs, activeWorkspaceRefById, ownHostId]);
+
+  const syncedBrowserWsIdsSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const tab of syncedBrowserState.tabs) {
+      if (tab.workspaceId) set.add(tab.workspaceId);
+    }
+    return set;
+  }, [syncedBrowserState.tabs]);
+
+  // Clean up manual pins when a browser tab closes.
+  const prevBrowserIdsByWsRef = useRef(new Map<string, Set<string>>());
+  useEffect(() => {
+    const prev = prevBrowserIdsByWsRef.current;
+    const next = new Map<string, Set<string>>();
+    for (const [wsKey, entries] of allBrowsersByWs) {
+      next.set(wsKey, new Set(entries.map((e) => e.browserId)));
+    }
+    const removed: { wsKey: string; itemKey: string }[] = [];
+    for (const [wsKey, prevIds] of prev) {
+      const nextIds = next.get(wsKey);
+      for (const browserId of prevIds) {
+        if (!nextIds || !nextIds.has(browserId)) {
+          removed.push({ wsKey, itemKey: tabItemKeyForBrowser(browserId) });
+        }
+      }
+    }
+    prevBrowserIdsByWsRef.current = next;
+    if (removed.length === 0) return;
+    update((cur) => {
+      let changed = false;
+      const nextMap = { ...cur.manualTabPins };
+      for (const { wsKey, itemKey } of removed) {
+        const wsPins = nextMap[wsKey];
+        if (!wsPins || !(itemKey in wsPins)) continue;
+        changed = true;
+        const copy = { ...wsPins };
+        delete copy[itemKey];
+        if (Object.keys(copy).length === 0) delete nextMap[wsKey];
+        else nextMap[wsKey] = copy;
+      }
+      return changed ? { ...cur, manualTabPins: nextMap } : cur;
+    });
+  }, [allBrowsersByWs, update]);
 
   const allDraftsByWs = useMemo(() => {
     if (pendingRemoteDraftsByWsId.size === 0) return localDraftsByWs;
@@ -1182,7 +1278,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
 
     const protectedIds: string[] = [];
     for (const wsId of wsIds) {
-      if (pendingRemoteDraftsByWsId.has(wsId)) {
+      if (pendingRemoteDraftsByWsId.has(wsId) || syncedBrowserWsIdsSet.has(wsId)) {
         protectedIds.push(wsId);
         continue;
       }
@@ -1194,7 +1290,13 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
       }
     }
     return protectedIds;
-  }, [activeWorkspaceRefById, active.workspace, workspaceLayout, pendingRemoteDraftsByWsId]);
+  }, [
+    activeWorkspaceRefById,
+    active.workspace,
+    workspaceLayout,
+    pendingRemoteDraftsByWsId,
+    syncedBrowserWsIdsSet,
+  ]);
 
   getProtectedWorkspaceIdsRef.current = getProtectedWorkspaceIds;
 
@@ -1442,19 +1544,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
   const openUnarchivedAgentTabInLayout = useCallback(
     (workspaceId: string, agentId: string): boolean => {
       if (!workspaceLayout) return false;
-      try {
-        const handle = workspaceLayout(workspaceId);
-        const alreadyOpen = handle
-          .get()
-          .tabs.some(
-            (tab) => tab.panelId === "paseo/agent" && String(tab.params.agentId ?? "") === agentId,
-          );
-        if (alreadyOpen) return true;
-        handle.open({ panelId: "paseo/agent", params: { agentId } }, { intent: "background" });
-        return true;
-      } catch {
-        return false;
-      }
+      return openUnarchivedAgentUnpinned(workspaceId, agentId);
     },
     [workspaceLayout],
   );
@@ -1541,7 +1631,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
   // Active sessions matching under the current search scope + active filters.
   const matchedActiveAgentKeys = useMemo(() => {
     if (!isFiltering) return null;
-    if (filterType === "terminals") return new Set<string>();
+    if (filterType === "terminals" || filterType === "browsers") return new Set<string>();
 
     let searchSet: Set<string> | null = null;
     if (isSearching) {
@@ -1616,18 +1706,20 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     projectKeyByWorkspaceKey,
   ]);
 
-  // Compute unified top-level Tabs (sessions, terminals, and draft agents) rule order & synced order for any workspace.
+  // Compute unified top-level Tabs (sessions, terminals, drafts, and browsers) rule order & synced order for any workspace.
   const computeWorkspaceTabModel = useCallback(
     (wsKey: string) => {
       const wsAgents = workspaceAgentIndex.get(wsKey);
       const termEntries = allTerminalsByWs.get(wsKey) ?? EMPTY_TERM_ENTRIES;
       const draftEntries = allDraftsByWs.get(wsKey) ?? EMPTY_DRAFT_ENTRIES;
+      const browserEntries = allBrowsersByWs.get(wsKey) ?? EMPTY_BROWSER_ENTRIES;
       const wsPins = settings.manualTabPins[wsKey] ?? EMPTY_WS_PINS;
 
       type TopItem =
         | (SortableTabMeta & { readonly kind: "session"; readonly agent: AgentMetaEntry })
         | (SortableTabMeta & { readonly kind: "terminal"; readonly term: TerminalEntry })
-        | (SortableTabMeta & { readonly kind: "draft"; readonly draft: DraftTabEntry });
+        | (SortableTabMeta & { readonly kind: "draft"; readonly draft: DraftTabEntry })
+        | (SortableTabMeta & { readonly kind: "browser"; readonly browser: BrowserTabEntry });
 
       const topItems: TopItem[] = [];
       if (wsAgents) {
@@ -1664,6 +1756,16 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
           lastActivityAt: draft.createdAt,
           sortTitle: draft.sortTitle,
           draft,
+        });
+      }
+      for (const browser of browserEntries) {
+        topItems.push({
+          kind: "browser",
+          itemKey: tabItemKeyForBrowser(browser.browserId),
+          createdAt: browser.createdAt,
+          lastActivityAt: browser.createdAt,
+          sortTitle: browser.sortTitle,
+          browser,
         });
       }
 
@@ -1720,14 +1822,27 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
           pushAgentWithChildren(item.agent, 2);
         } else if (item.kind === "draft") {
           const allowDraftsByFilter =
-            filterType !== "terminals" && filterProviders.size === 0;
+            filterType !== "terminals" && filterType !== "browsers" && filterProviders.size === 0;
           if (!allowDraftsByFilter) continue;
           if (!isSearching || matchesAllWords(item.draft.title, queryWords)) {
             rows.push({ kind: "draft", itemKey: item.itemKey, draft: item.draft, depth: 2 });
           }
+        } else if (item.kind === "browser") {
+          const allowBrowsersByFilter =
+            filterType !== "sessions" &&
+            filterType !== "terminals" &&
+            (filterType === "browsers" || filterProviders.size === 0);
+          if (!allowBrowsersByFilter) continue;
+          if (
+            !isSearching ||
+            matchesAllWords(`${item.browser.displayTitle} ${item.browser.url}`, queryWords)
+          ) {
+            rows.push({ kind: "browser", itemKey: item.itemKey, browser: item.browser, depth: 2 });
+          }
         } else {
           const allowTerminalsByFilter =
             filterType !== "sessions" &&
+            filterType !== "browsers" &&
             (filterType === "terminals" || filterProviders.size === 0);
           if (!allowTerminalsByFilter) continue;
           if (!isSearching) {
@@ -1743,7 +1858,10 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
       }
 
       const fullTotal =
-        (wsAgents ? wsAgents.allAgentKeys.size : 0) + termEntries.length + draftEntries.length;
+        (wsAgents ? wsAgents.allAgentKeys.size : 0) +
+        termEntries.length +
+        draftEntries.length +
+        browserEntries.length;
 
       return {
         ruleSortedKeys,
@@ -1757,6 +1875,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
       workspaceAgentIndex,
       allTerminalsByWs,
       allDraftsByWs,
+      allBrowsersByWs,
       settings.manualTabPins,
       settings.sessionSort,
       matchedActiveAgentKeys,
@@ -1994,12 +2113,20 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     for (const key of workspaceAgentIndex.keys()) wsKeys.add(key);
     for (const key of allTerminalsByWs.keys()) wsKeys.add(key);
     for (const key of allDraftsByWs.keys()) wsKeys.add(key);
+    for (const key of allBrowsersByWs.keys()) wsKeys.add(key);
 
     for (const wsKey of wsKeys) {
       const wsAgents = workspaceAgentIndex.get(wsKey);
       const termEntries = allTerminalsByWs.get(wsKey) ?? EMPTY_TERM_ENTRIES;
       const draftEntries = allDraftsByWs.get(wsKey) ?? EMPTY_DRAFT_ENTRIES;
-      if ((wsAgents?.entries.length ?? 0) + termEntries.length + draftEntries.length === 0) {
+      const browserEntries = allBrowsersByWs.get(wsKey) ?? EMPTY_BROWSER_ENTRIES;
+      if (
+        (wsAgents?.entries.length ?? 0) +
+          termEntries.length +
+          draftEntries.length +
+          browserEntries.length ===
+        0
+      ) {
         continue;
       }
 
@@ -2031,6 +2158,14 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
           minCreated = draft.createdAt;
         }
       }
+      for (const browser of browserEntries) {
+        if (browser.createdAt && browser.createdAt > maxActivity) {
+          maxActivity = browser.createdAt;
+        }
+        if (browser.createdAt && (!minCreated || browser.createdAt < minCreated)) {
+          minCreated = browser.createdAt;
+        }
+      }
       map.set(wsKey, {
         lastActivityAt: maxActivity,
         createdAt: minCreated,
@@ -2038,7 +2173,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
       });
     }
     return map;
-  }, [workspaceAgentIndex, allTerminalsByWs, allDraftsByWs]);
+  }, [workspaceAgentIndex, allTerminalsByWs, allDraftsByWs, allBrowsersByWs]);
 
   // Active workspaces per project: pinned first, then ordered strictly by active child tabs,
   // followed by any manual drag-order pins for that project.
@@ -2808,6 +2943,240 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
       return false;
     });
   }, [killTerminal]);
+
+  const promptRenameBrowser = useCallback(
+    (browser: BrowserTabEntry) => {
+      const defaultTitle = formatBrowserDefaultTitle(browser);
+      setRenameDialog({
+        modalTitle: "Rename browser tab",
+        currentName: browser.customTitle?.trim() || browser.displayTitle,
+        placeholder: defaultTitle,
+        hint: `Leave blank to restore the page title (${defaultTitle}).`,
+        allowEmpty: true,
+        onSave: async (nextTitle) => {
+          try {
+            await renameBrowserTabRemote(browser.browserId, nextTitle);
+          } catch (err) {
+            toast.error(err instanceof Error ? err.message : "Could not rename browser tab");
+            throw err;
+          }
+        },
+      });
+    },
+    [toast],
+  );
+
+  // Bridge Paseo's native desktop/mobile tab context menu "Copy browser id" action to toast feedback.
+  useEffect(() => {
+    return registerBrowserCopyIdBridge((browserId) => {
+      copyWithToast(browserId, "browser ID");
+    });
+  }, [copyWithToast]);
+
+  // Bridge Paseo's native desktop/mobile tab menu "Rename" fallback to Sidebarly's RenameModal.
+  useEffect(() => {
+    return registerBrowserRenameBridge((browserId) => {
+      const browser = syncedBrowserState.byId.get(browserId);
+      if (browser) {
+        promptRenameBrowser(browser);
+      } else {
+        setRenameDialog({
+          modalTitle: "Rename browser tab",
+          currentName: "",
+          placeholder: "Browser tab name",
+          hint: "Leave blank to restore the page title.",
+          allowEmpty: true,
+          onSave: async (nextTitle) => {
+            try {
+              await renameBrowserTabRemote(browserId, nextTitle);
+            } catch (err) {
+              toast.error(err instanceof Error ? err.message : "Could not rename browser tab");
+              throw err;
+            }
+          },
+        });
+      }
+    });
+  }, [syncedBrowserState.byId, promptRenameBrowser, toast]);
+
+  // Bridge remote browser launch from Mobile to mount an unvisited workspace on Mac Desktop.
+  useEffect(() => {
+    return registerWorkspaceOpenBridge((workspaceId) => {
+      const wsRef = activeWorkspaceRefById.get(workspaceId);
+      if (!wsRef) return false;
+      navigation.openWorkspace(wsRef);
+      return true;
+    });
+  }, [activeWorkspaceRefById, navigation]);
+
+  const openBrowserTab = useCallback(
+    (wsRef: WorkspaceRef, browser: BrowserTabEntry) => {
+      expandCollapsedWorkspace(wsRef.key);
+      if (isElectronDesktopRuntime()) {
+        if (workspaceLayout) {
+          try {
+            const handle = workspaceLayout(wsRef.id);
+            const existing = handle
+              .get()
+              .tabs.find(
+                (t) =>
+                  t.panelId === "paseo/browser" &&
+                  String(t.params.browserId ?? "") === browser.browserId,
+              );
+            if (existing) {
+              handle.focus(existing.id);
+            } else {
+              handle.open(
+                { panelId: "paseo/browser", params: { browserId: browser.browserId } },
+                { intent: "reveal" },
+              );
+            }
+          } catch {
+            // Fall through to opening workspace.
+          }
+        }
+        navigation.openWorkspace(wsRef);
+        dismiss();
+        return;
+      }
+
+      // Mobile & non-Electron Web: open Sidebarly's interactive Remote Browser panel for this browserId.
+      if (workspaceLayout) {
+        try {
+          workspaceLayout(wsRef.id).open(
+            { panelId: REMOTE_BROWSER_PANEL_ID, params: { browserId: browser.browserId } },
+            { intent: "reveal" },
+          );
+        } catch {
+          toast.error("Could not open remote browser tab");
+          return;
+        }
+      }
+      navigation.openWorkspace(wsRef);
+      dismiss();
+    },
+    [expandCollapsedWorkspace, workspaceLayout, navigation, dismiss, toast],
+  );
+
+  const launchRemoteBrowserTab = useCallback(
+    async (wsRef: WorkspaceRef) => {
+      expandCollapsedWorkspace(wsRef.key);
+      if (!syncedBrowserState.hostOnline) {
+        toast.error("Open Paseo Desktop on your Mac to launch a browser tab");
+        return;
+      }
+      try {
+        const res = await browserRemoteCommand({
+          command: "new_tab",
+          workspaceId: wsRef.id,
+        });
+        if (!res.ok || !res.browserId) {
+          toast.error(res.error ?? "Could not open browser tab on Mac");
+          return;
+        }
+        markBrowserTabLaunching(res.browserId);
+        if (workspaceLayout) {
+          try {
+            workspaceLayout(wsRef.id).open(
+              { panelId: REMOTE_BROWSER_PANEL_ID, params: { browserId: res.browserId } },
+              { intent: "reveal" },
+            );
+          } catch {
+            // Ignore layout errors; workspace navigation still runs below.
+          }
+        }
+        navigation.openWorkspace(wsRef);
+        dismiss();
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "Could not open browser tab");
+      }
+    },
+    [
+      expandCollapsedWorkspace,
+      syncedBrowserState.hostOnline,
+      browserRemoteCommand,
+      workspaceLayout,
+      navigation,
+      dismiss,
+      toast,
+    ],
+  );
+
+  // Bridge Mobile topbar Workspace tabs footer "Browser" button to launch a remote browser tab.
+  useEffect(() => {
+    return registerBrowserLaunchBridge((workspaceId) => {
+      const wsRef = activeWorkspaceRefById.get(workspaceId);
+      if (wsRef) {
+        void launchRemoteBrowserTab(wsRef);
+      } else {
+        toast.error("Workspace unavailable for browser launch");
+      }
+    });
+  }, [activeWorkspaceRefById, launchRemoteBrowserTab, toast]);
+
+  const closeBrowserTab = useCallback(
+    async (wsKey: string, wsRef: WorkspaceRef, browser: BrowserTabEntry) => {
+      if (isElectronDesktopRuntime()) {
+        if (!workspaceLayout) return;
+        try {
+          const handle = workspaceLayout(wsRef.id);
+          const matching = handle
+            .get()
+            .tabs.find(
+              (t) =>
+                t.panelId === "paseo/browser" &&
+                String(t.params.browserId ?? "") === browser.browserId,
+            );
+          if (matching) {
+            handle.close(matching.id);
+          }
+          unpinManualTab(wsKey, tabItemKeyForBrowser(browser.browserId));
+          if (!hasOtherOrDraftMainTab(handle.get())) {
+            void requestPruneIfEmpty(wsRef.hostId, wsRef.id, wsKey);
+          }
+        } catch (err) {
+          toast.error(err instanceof Error ? err.message : "Could not close browser tab");
+        }
+        return;
+      }
+
+      // Close any local remote-browser panel tab on this device, and close the tab on Mac Desktop.
+      markBrowserTabClosedBySidebar(browser.browserId);
+      removeLocalBrowserTabOptimistic(browser.browserId);
+      if (workspaceLayout) {
+        try {
+          const handle = workspaceLayout(wsRef.id);
+          const localTabs = handle
+            .get()
+            .tabs.filter(
+              (t) =>
+                (t.panelId === "sidebarly/remote-browser" ||
+                  t.panelId.endsWith("/remote-browser")) &&
+                String(t.params.browserId ?? "") === browser.browserId,
+            );
+          for (const t of localTabs) {
+            handle.close(t.id);
+          }
+        } catch {
+          // Ignore local close errors.
+        }
+      }
+      unpinManualTab(wsKey, tabItemKeyForBrowser(browser.browserId));
+      try {
+        const res = await browserRemoteCommand({
+          command: "close_tab",
+          workspaceId: wsRef.id,
+          browserId: browser.browserId,
+        });
+        if (!res.ok && res.error) {
+          toast.error(res.error);
+        }
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "Could not close browser tab");
+      }
+    },
+    [workspaceLayout, unpinManualTab, requestPruneIfEmpty, browserRemoteCommand, toast],
+  );
 
   const focusDraftTab = useCallback(
     (wsRef: WorkspaceRef, tabId: string) => {
@@ -3661,6 +4030,84 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     [focusDraftTab, unpinManualTab, closeDraftTab],
   );
 
+  const openBrowserContextMenu = useCallback(
+    (
+      x: number,
+      y: number,
+      wsKey: string,
+      wsRef: WorkspaceRef,
+      browser: BrowserTabEntry,
+      info: { title: string; url: string; browserId: string; pinned: boolean },
+    ) => {
+      const items: ContextMenuItem[] = [
+        {
+          id: "open-browser",
+          label: "Open browser tab",
+          icon: "Globe",
+          onPress: () => openBrowserTab(wsRef, browser),
+        },
+      ];
+      if (info.pinned) {
+        items.push({
+          id: "unpin-browser",
+          label: "Unpin (restore tab order)",
+          icon: "PinOff",
+          separatorBefore: true,
+          onPress: () => unpinManualTab(wsKey, tabItemKeyForBrowser(info.browserId)),
+        });
+      }
+      items.push(
+        {
+          id: "rename-browser",
+          label: "Rename browser tab…",
+          icon: "Pencil",
+          separatorBefore: !info.pinned,
+          onPress: () => promptRenameBrowser(browser),
+        },
+        {
+          id: "copy-id",
+          label: "Copy browser ID",
+          icon: "Copy",
+          onPress: () => copyWithToast(info.browserId, "browser ID"),
+        },
+      );
+      if (info.url && info.url !== "about:blank") {
+        items.push({
+          id: "copy-url",
+          label: "Copy URL",
+          icon: "Link",
+          onPress: () => copyWithToast(info.url, "URL"),
+        });
+      }
+      if (/^https?:\/\//i.test(info.url)) {
+        items.push({
+          id: "open-external",
+          label: "Open in device browser",
+          icon: "ExternalLink",
+          onPress: () => {
+            void Linking.openURL(info.url).catch(() => toast.error("Could not open URL"));
+          },
+        });
+      }
+      items.push({
+        id: "close-browser",
+        label: "Close browser tab",
+        icon: "Trash2",
+        danger: true,
+        separatorBefore: true,
+        onPress: () => void closeBrowserTab(wsKey, wsRef, browser),
+      });
+      setMenu({
+        title: info.title,
+        subtitle: info.url && info.url !== "about:blank" ? info.url : info.browserId.slice(0, 8),
+        x,
+        y,
+        items,
+      });
+    },
+    [openBrowserTab, unpinManualTab, promptRenameBrowser, copyWithToast, closeBrowserTab, toast],
+  );
+
   const openArchivedProjectContextMenu = useCallback(
     (x: number, y: number, proj: ArchivedProjectGroup) => {
       const isLabel =
@@ -3818,7 +4265,9 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
           ? row.ref.key === activeAgentKey
           : row.kind === "terminal"
             ? activeTerminalId !== null && row.ref.id === activeTerminalId
-            : activeDraftTabId !== null && row.draft.tabId === activeDraftTabId,
+            : row.kind === "browser"
+              ? activeBrowserId !== null && row.browser.browserId === activeBrowserId
+              : activeDraftTabId !== null && row.draft.tabId === activeDraftTabId,
       );
     const isWorkspaceRowActive = isThisWorkspaceActive && (isCollapsed || !hasActiveChild);
 
@@ -3940,6 +4389,34 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
             onClose={() => closeDraftTab(wsRef.key, wsRef, row.draft.tabId)}
             onContextMenu={(x, y, info) =>
               openDraftContextMenu(x, y, wsRef.key, wsRef, row.draft.tabId, info)
+            }
+          />
+        );
+      }
+      if (row.kind === "browser") {
+        return (
+          <BrowserRow
+            key={`${options.keyPrefix}:b:${row.browser.browserId}`}
+            browserId={row.browser.browserId}
+            title={row.browser.displayTitle}
+            url={row.browser.url}
+            isLoading={row.browser.isLoading}
+            depth={row.depth}
+            isActive={isThisWorkspaceActive && activeBrowserId === row.browser.browserId}
+            isManualPinned={isManualPinned}
+            isDragging={isDraggingRow}
+            dragHandleProps={dragHandle}
+            touchDragHandle={touchHandle}
+            compact={layout.compact}
+            g={g}
+            p={p}
+            onPress={() => openBrowserTab(wsRef, row.browser)}
+            onUnpin={() => unpinManualTab(wsRef.key, row.itemKey)}
+            onRename={() => promptRenameBrowser(row.browser)}
+            onCopyId={(id) => copyWithToast(id, "browser ID")}
+            onClose={() => void closeBrowserTab(wsRef.key, wsRef, row.browser)}
+            onContextMenu={(x, y, info) =>
+              openBrowserContextMenu(x, y, wsRef.key, wsRef, row.browser, info)
             }
           />
         );
@@ -4863,7 +5340,11 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
             return;
           }
           if (item.id === "tab:browser") {
-            triggerNewTabInWorkspace(target.wsRef, "browser");
+            if (isElectronDesktopRuntime()) {
+              triggerNewTabInWorkspace(target.wsRef, "browser");
+            } else {
+              void launchRemoteBrowserTab(target.wsRef);
+            }
             return;
           }
           if (item.id === "tab:terminal") {

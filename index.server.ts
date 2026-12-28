@@ -1,8 +1,13 @@
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import path from "node:path";
 import type { OwnedSubscription, PaseoAgentListResult, PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { resolveServerAgentPromptAt } from "./shared/activity";
 import {
   archivedChangedSub,
+  browserHostCommandResultRpc,
+  browserHostCommandSub,
+  browserRemoteCommandRpc,
   deleteAgentRpc,
   deleteProjectRpc,
   deleteWorkspaceRpc,
@@ -11,24 +16,45 @@ import {
   listArchivedRpc,
   pruneEmptyWorkspaceRpc,
   renameAgentRpc,
+  renameBrowserRpc,
   renameTerminalRpc,
   renameWorkspaceRpc,
   restoreWorkspaceRpc,
   searchContentRpc,
+  syncBrowserTabsRpc,
   syncDraftTabRpc,
   unarchiveAgentRpc,
   unarchiveWorkspaceSessionsRpc,
   type AgentSyncEvent,
+  type BrowserCommandInput,
+  type BrowserCommandResult,
+  type BrowserTabSnapshot,
+  type ClosedDraftSnapshot,
   type DraftSyncEvent,
+  type OpenDraftSnapshot,
 } from "./shared/rpc";
 import { createHandlers } from "./server/handlers";
-import { createLocalDaemonPool } from "./server/local-daemon";
+import { createLocalDaemonPool, resolvePaseoHome } from "./server/local-daemon";
 
 interface ArchivedChangedEvent {
   readonly rev: number;
   readonly promptUpdates?: Record<string, string>;
   readonly draftEvent?: DraftSyncEvent;
   readonly agentEvent?: AgentSyncEvent;
+  readonly activeAgentIdsSnapshot?: string[];
+  readonly openDraftsSnapshot?: OpenDraftSnapshot[];
+  readonly closedDraftsSnapshot?: ClosedDraftSnapshot[];
+  readonly browserTabsSnapshot?: BrowserTabSnapshot[];
+  readonly browserHostOnline?: boolean;
+}
+
+const MAX_RECENTLY_CLOSED_DRAFTS = 200;
+const MAX_OPEN_DRAFTS = 100;
+const MAX_BROWSER_CUSTOM_TITLES = 500;
+const BROWSER_COMMAND_TIMEOUT_MS = 18_000;
+
+function browserTitlesFilePath(): string {
+  return path.join(resolvePaseoHome(), "plugin-data", "sidebarly", "browser-titles.json");
 }
 
 export default function contribute(server: PluginServerContext) {
@@ -42,11 +68,44 @@ export default function contribute(server: PluginServerContext) {
   const knownWorkspaceByAgentId = new Map<string, string>();
   const livePromptByAgentId = new Map<string, string>();
   const lastPromptUpdatedAtMs = new Map<string, number>();
+  const openDraftsByKey = new Map<string, { workspaceId: string; draftId: string; title?: string }>();
+  const recentlyClosedDraftsByKey = new Map<string, ClosedDraftSnapshot>();
+  // Connected Paseo Desktop browser host bridges (for syncing Mac browser tabs & relaying mobile control).
+  const desktopBrowserHosts = new Map<
+    string,
+    {
+      push: (event: { requestId: string; payload: BrowserCommandInput }) => Promise<void>;
+    }
+  >();
+  const browserTabsByHostClientId = new Map<string, BrowserTabSnapshot[]>();
+  const browserCustomTitles = new Map<string, string>();
+  let browserTitlesSaveQueue: Promise<void> = Promise.resolve();
+  const pendingBrowserCommands = new Map<
+    string,
+    {
+      hostClientId: string;
+      resolve: (result: BrowserCommandResult) => void;
+      timer: ReturnType<typeof setTimeout>;
+    }
+  >();
+  let browserReqSeq = 0;
   let hasSeededActiveIds = false;
+  let activeAgentsSnapshotComplete = false;
   let watcherStarted = false;
   let watcherReady = false;
   let activeAgentSubscription: OwnedSubscription<PaseoAgentListResult> | null = null;
   let unsubscribeAgentObserver: (() => void) | null = null;
+
+  const draftMapKey = (workspaceId: string, draftId: string) => `${workspaceId}\u0000${draftId}`;
+
+  const setBoundedMap = <K, V>(map: Map<K, V>, key: K, value: V, limit: number) => {
+    if (map.has(key)) map.delete(key);
+    map.set(key, value);
+    if (map.size > limit) {
+      const oldest = map.keys().next().value;
+      if (oldest !== undefined) map.delete(oldest);
+    }
+  };
 
   const broadcast = (event: ArchivedChangedEvent) => {
     for (const listener of listeners) {
@@ -75,7 +134,76 @@ export default function contribute(server: PluginServerContext) {
     broadcast({ rev: archivedRev, promptUpdates });
   };
 
-  const applyAgentSnapshotList = (entries: PaseoAgentListResult["entries"]) => {
+  const persistBrowserCustomTitles = (): Promise<void> => {
+    const serialized = JSON.stringify(Object.fromEntries(browserCustomTitles), null, 2);
+    const filePath = browserTitlesFilePath();
+    browserTitlesSaveQueue = browserTitlesSaveQueue
+      .catch(() => {})
+      .then(async () => {
+        await mkdir(path.dirname(filePath), { recursive: true });
+        await writeFile(filePath, serialized, "utf8");
+      })
+      .catch(() => {});
+    return browserTitlesSaveQueue;
+  };
+
+  void readFile(browserTitlesFilePath(), "utf8")
+    .then((raw) => {
+      if (stopped) return;
+      const parsed = JSON.parse(raw) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+      let loaded = 0;
+      for (const [id, title] of Object.entries(parsed as Record<string, unknown>)) {
+        if (typeof id === "string" && id && typeof title === "string" && title.trim()) {
+          if (!browserCustomTitles.has(id)) {
+            setBoundedMap(browserCustomTitles, id, title.trim(), MAX_BROWSER_CUSTOM_TITLES);
+            loaded += 1;
+          }
+        }
+      }
+      if (loaded > 0 && listeners.size > 0) {
+        broadcastBrowserState();
+      }
+    })
+    .catch(() => {});
+
+  const aggregateBrowserTabs = (): BrowserTabSnapshot[] => {
+    const byId = new Map<string, BrowserTabSnapshot>();
+    for (const [hostClientId, tabs] of browserTabsByHostClientId) {
+      if (!desktopBrowserHosts.has(hostClientId)) continue;
+      for (const tab of tabs) {
+        if (!byId.has(tab.browserId)) {
+          const customTitle = browserCustomTitles.get(tab.browserId);
+          byId.set(tab.browserId, customTitle ? { ...tab, customTitle } : { ...tab, customTitle: undefined });
+        }
+      }
+    }
+    return [...byId.values()];
+  };
+
+  const broadcastBrowserState = () => {
+    broadcast({
+      rev: archivedRev,
+      browserTabsSnapshot: aggregateBrowserTabs(),
+      browserHostOnline: desktopBrowserHosts.size > 0,
+    });
+  };
+
+  const pickBrowserHostClientId = (browserId?: string): string | null => {
+    if (browserId) {
+      for (const [hostClientId, tabs] of browserTabsByHostClientId) {
+        if (!desktopBrowserHosts.has(hostClientId)) continue;
+        if (tabs.some((t) => t.browserId === browserId)) return hostClientId;
+      }
+    }
+    const first = desktopBrowserHosts.keys().next().value;
+    return typeof first === "string" ? first : null;
+  };
+
+  const applyAgentSnapshotList = (
+    entries: PaseoAgentListResult["entries"],
+    hasMore?: boolean,
+  ) => {
     const nextActiveIds = new Set<string>();
     const changed: Record<string, string> = {};
     const nowMs = Date.now();
@@ -105,13 +233,24 @@ export default function contribute(server: PluginServerContext) {
     }
 
     hasSeededActiveIds = true;
-    broadcastPromptUpdates(changed);
+    activeAgentsSnapshotComplete = !hasMore;
+
+    if (activeAgentsSnapshotComplete || Object.keys(changed).length > 0) {
+      broadcast({
+        rev: archivedRev,
+        ...(Object.keys(changed).length > 0 ? { promptUpdates: changed } : {}),
+        ...(activeAgentsSnapshotComplete
+          ? { activeAgentIdsSnapshot: [...knownActiveAgentIds] }
+          : {}),
+      });
+    }
   };
 
   const stopAgentWatcher = () => {
     watcherStarted = false;
     watcherReady = false;
     hasSeededActiveIds = false;
+    activeAgentsSnapshotComplete = false;
     const unsub = unsubscribeAgentObserver;
     unsubscribeAgentObserver = null;
     if (unsub) {
@@ -146,11 +285,11 @@ export default function contribute(server: PluginServerContext) {
         }
         activeAgentSubscription = listed.subscription;
         watcherReady = true;
-        applyAgentSnapshotList(listed.entries);
+        applyAgentSnapshotList(listed.entries, listed.pageInfo?.hasMore);
 
         unsubscribeAgentObserver = listed.subscription.subscribe({
           snapshot: (snap) => {
-            applyAgentSnapshotList(snap.entries);
+            applyAgentSnapshotList(snap.entries, snap.pageInfo?.hasMore);
           },
           update: (msg) => {
             if (msg.type !== "agent_update") return;
@@ -208,6 +347,7 @@ export default function contribute(server: PluginServerContext) {
                       workspaceId: ag.workspaceId,
                       agentId: ag.id,
                       isSubagent: Boolean(ag.labels?.["paseo.parent-agent-id"]),
+                      wasUnarchived: true,
                     }
                   : undefined,
               );
@@ -240,7 +380,132 @@ export default function contribute(server: PluginServerContext) {
   server.handle(searchContentRpc, handlers.handleSearchContent);
   server.handle(getNewTabMenuRpc, handlers.handleGetNewTabMenu);
   server.handle(launchTerminalRpc, handlers.handleLaunchTerminal);
+  server.handle(syncBrowserTabsRpc, async (input) => {
+    if (desktopBrowserHosts.has(input.clientId)) {
+      browserTabsByHostClientId.set(input.clientId, input.tabs);
+      broadcastBrowserState();
+    } else {
+      // Cache briefly in case initial sync arrives slightly before host_commands subscription attaches.
+      browserTabsByHostClientId.set(input.clientId, input.tabs);
+    }
+    return { ok: true as const };
+  });
+  server.handle(renameBrowserRpc, async (input) => {
+    const trimmed = input.title?.trim() ?? "";
+    if (trimmed) {
+      setBoundedMap(browserCustomTitles, input.browserId, trimmed, MAX_BROWSER_CUSTOM_TITLES);
+    } else {
+      browserCustomTitles.delete(input.browserId);
+    }
+    await persistBrowserCustomTitles();
+    broadcastBrowserState();
+    return { ok: true as const };
+  });
+  server.handle(browserHostCommandResultRpc, async (input) => {
+    const pending = pendingBrowserCommands.get(input.requestId);
+    if (pending) {
+      pendingBrowserCommands.delete(input.requestId);
+      clearTimeout(pending.timer);
+      const res = input.result;
+      if (res.ok && res.tabs) {
+        const enrichedTabs = res.tabs.map((tab) => {
+          const customTitle = browserCustomTitles.get(tab.browserId);
+          return customTitle ? { ...tab, customTitle } : { ...tab, customTitle: undefined };
+        });
+        pending.resolve({ ...res, tabs: enrichedTabs });
+      } else if (res.ok && res.browserId) {
+        const customTitle = browserCustomTitles.get(res.browserId) ?? null;
+        pending.resolve({ ...res, customTitle });
+      } else {
+        pending.resolve(res);
+      }
+    }
+    return { ok: true as const };
+  });
+  server.handle(browserRemoteCommandRpc, async (input) => {
+    const targetBrowserId = "browserId" in input ? input.browserId : undefined;
+    const hostClientId = pickBrowserHostClientId(targetBrowserId);
+    const host = hostClientId ? desktopBrowserHosts.get(hostClientId) : undefined;
+    if (!hostClientId || !host) {
+      return {
+        ok: false,
+        error: "Desktop browser host is offline. Open Paseo Desktop on your Mac.",
+      };
+    }
+
+    browserReqSeq += 1;
+    const requestId = `sbb_${Date.now().toString(36)}_${browserReqSeq}`;
+    const result = await new Promise<BrowserCommandResult>((resolve) => {
+      const timer = setTimeout(() => {
+        pendingBrowserCommands.delete(requestId);
+        resolve({ ok: false, error: "Browser host timed out responding." });
+      }, BROWSER_COMMAND_TIMEOUT_MS);
+
+      pendingBrowserCommands.set(requestId, { hostClientId, resolve, timer });
+      void host.push({ requestId, payload: input }).catch(() => {
+        const current = pendingBrowserCommands.get(requestId);
+        if (current) {
+          pendingBrowserCommands.delete(requestId);
+          clearTimeout(current.timer);
+          resolve({ ok: false, error: "Could not reach Desktop browser host." });
+        }
+      });
+    });
+    if (input.command === "close_tab" && result.ok && browserCustomTitles.delete(input.browserId)) {
+      void persistBrowserCustomTitles();
+    }
+    return result;
+  });
+  server.handle(browserHostCommandSub, async (input, { push, signal }) => {
+    const { clientId } = input;
+    desktopBrowserHosts.set(clientId, {
+      push: (event) => push(event),
+    });
+    if (!browserTabsByHostClientId.has(clientId)) {
+      browserTabsByHostClientId.set(clientId, []);
+    }
+    broadcastBrowserState();
+
+    const cleanup = () => {
+      const current = desktopBrowserHosts.get(clientId);
+      if (current) {
+        desktopBrowserHosts.delete(clientId);
+      }
+      browserTabsByHostClientId.delete(clientId);
+      for (const [reqId, pending] of [...pendingBrowserCommands.entries()]) {
+        if (pending.hostClientId !== clientId) continue;
+        pendingBrowserCommands.delete(reqId);
+        clearTimeout(pending.timer);
+        pending.resolve({ ok: false, error: "Desktop browser host disconnected." });
+      }
+      broadcastBrowserState();
+    };
+    signal.addEventListener("abort", cleanup, { once: true });
+    return cleanup;
+  });
   server.handle(syncDraftTabRpc, async (input) => {
+    const key = draftMapKey(input.workspaceId, input.draftId);
+    if (input.action === "open") {
+      recentlyClosedDraftsByKey.delete(key);
+      setBoundedMap(
+        openDraftsByKey,
+        key,
+        {
+          workspaceId: input.workspaceId,
+          draftId: input.draftId,
+          ...(input.title ? { title: input.title } : {}),
+        },
+        MAX_OPEN_DRAFTS,
+      );
+    } else {
+      openDraftsByKey.delete(key);
+      setBoundedMap(
+        recentlyClosedDraftsByKey,
+        key,
+        { workspaceId: input.workspaceId, draftId: input.draftId },
+        MAX_RECENTLY_CLOSED_DRAFTS,
+      );
+    }
     broadcast({
       rev: archivedRev,
       draftEvent: {
@@ -261,10 +526,28 @@ export default function contribute(server: PluginServerContext) {
     listeners.add(onChange);
     ensureAgentWatcher(paseo);
 
-    if (livePromptByAgentId.size > 0) {
+    const hasPrompts = livePromptByAgentId.size > 0;
+    const hasOpenDrafts = openDraftsByKey.size > 0;
+    const hasClosedDrafts = recentlyClosedDraftsByKey.size > 0;
+    const hasActiveSnapshot = hasSeededActiveIds && activeAgentsSnapshotComplete;
+    const browserTabsSnapshot = aggregateBrowserTabs();
+    const browserHostOnline = desktopBrowserHosts.size > 0;
+    if (
+      hasPrompts ||
+      hasOpenDrafts ||
+      hasClosedDrafts ||
+      hasActiveSnapshot ||
+      browserHostOnline ||
+      browserTabsSnapshot.length > 0
+    ) {
       void push({
         rev: archivedRev,
-        promptUpdates: Object.fromEntries(livePromptByAgentId),
+        ...(hasPrompts ? { promptUpdates: Object.fromEntries(livePromptByAgentId) } : {}),
+        ...(hasActiveSnapshot ? { activeAgentIdsSnapshot: [...knownActiveAgentIds] } : {}),
+        ...(hasOpenDrafts ? { openDraftsSnapshot: [...openDraftsByKey.values()] } : {}),
+        ...(hasClosedDrafts ? { closedDraftsSnapshot: [...recentlyClosedDraftsByKey.values()] } : {}),
+        browserTabsSnapshot,
+        browserHostOnline,
       }).catch(() => {});
     }
 
@@ -296,6 +579,7 @@ export default function contribute(server: PluginServerContext) {
             workspaceId: agent.workspaceId,
             agentId: agent.id,
             isSubagent: Boolean(agent.parentAgentId),
+            wasUnarchived: false,
           }
         : undefined,
     );
@@ -340,6 +624,13 @@ export default function contribute(server: PluginServerContext) {
     stopped = true;
     stopAgentWatcher();
     listeners.clear();
+    for (const [reqId, pending] of [...pendingBrowserCommands.entries()]) {
+      pendingBrowserCommands.delete(reqId);
+      clearTimeout(pending.timer);
+      pending.resolve({ ok: false, error: "Sidebarly plugin stopped." });
+    }
+    desktopBrowserHosts.clear();
+    browserTabsByHostClientId.clear();
     await pool.stop();
   };
 }

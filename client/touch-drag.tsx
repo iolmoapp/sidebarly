@@ -162,6 +162,7 @@ export function TouchDragHandle({
   orderedKeys,
   rowGap = 2,
   defaultRowHeight = 42,
+  hitSlop,
   color,
   activeColor,
   isDragging = false,
@@ -175,6 +176,7 @@ export function TouchDragHandle({
   orderedKeys: readonly string[];
   rowGap?: number;
   defaultRowHeight?: number;
+  hitSlop?: { readonly top?: number; readonly bottom?: number; readonly left?: number; readonly right?: number };
   color: string;
   activeColor?: string;
   isDragging?: boolean;
@@ -326,7 +328,7 @@ export function TouchDragHandle({
       accessible
       accessibilityRole="adjustable"
       accessibilityLabel={accessibilityLabel ?? "Drag to reorder"}
-      hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+      hitSlop={hitSlop ?? { top: 6, bottom: 6, left: 6, right: 6 }}
       style={{
         width: 28,
         height: 28,

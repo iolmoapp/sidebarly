@@ -37,6 +37,10 @@ export function tabItemKeyForDraft(tabId: string): string {
   return `draft:${tabId}`;
 }
 
+export function tabItemKeyForBrowser(browserId: string): string {
+  return `browser:${browserId}`;
+}
+
 export function tabItemKeyForLayoutTab(tab: PluginLayoutTab): string | null {
   if (tab.panelId === "paseo/agent" && tab.params.agentId !== undefined) {
     return tabItemKeyForAgent(String(tab.params.agentId));
@@ -46,6 +50,14 @@ export function tabItemKeyForLayoutTab(tab: PluginLayoutTab): string | null {
   }
   if (tab.panelId === "paseo/draft") {
     return tabItemKeyForDraft(tab.id);
+  }
+  if (
+    (tab.panelId === "paseo/browser" ||
+      tab.panelId === "sidebarly/remote-browser" ||
+      tab.panelId.endsWith("/remote-browser")) &&
+    tab.params.browserId !== undefined
+  ) {
+    return tabItemKeyForBrowser(String(tab.params.browserId));
   }
   return null;
 }

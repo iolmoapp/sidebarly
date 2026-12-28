@@ -26,7 +26,7 @@ const SEARCH_SCOPE_OPTIONS: readonly { value: SearchScope; label: string }[] = [
   { value: "content", label: "Title + chat & terminals" },
 ];
 
-export type FilterTypeMode = "all" | "sessions" | "terminals";
+export type FilterTypeMode = "all" | "sessions" | "terminals" | "browsers";
 
 export interface PopoverAnchor {
   readonly left: number;
@@ -407,6 +407,14 @@ export function FilterPopover({
           compact={compact}
           p={p}
           onPress={() => onChangeType("terminals")}
+        />
+        <OptionRow
+          label="Browsers"
+          icon="Globe"
+          selected={filterType === "browsers"}
+          compact={compact}
+          p={p}
+          onPress={() => onChangeType("browsers")}
         />
 
         {availableProviders.length > 0 ? (

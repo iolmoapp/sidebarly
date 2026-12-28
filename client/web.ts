@@ -113,6 +113,13 @@ interface WebDesktopDialog {
   ask?: (message: string, options?: Record<string, unknown>) => Promise<boolean>;
 }
 
+interface WebDesktopBrowser {
+  executeAutomationCommand?: (
+    request: Record<string, unknown>,
+    context: { serverId: string; uploadRoot: string | null },
+  ) => Promise<Record<string, unknown>>;
+}
+
 interface WebWindow {
   innerWidth?: number;
   innerHeight?: number;
@@ -127,7 +134,7 @@ interface WebWindow {
     backgroundColor?: string;
   };
   confirm?: (message?: string) => boolean;
-  paseoDesktop?: { dialog?: WebDesktopDialog };
+  paseoDesktop?: { dialog?: WebDesktopDialog; browser?: WebDesktopBrowser };
   matchMedia?(query: string): { matches: boolean };
   requestAnimationFrame?(cb: () => void): number;
   cancelAnimationFrame?(id: number): void;
@@ -631,14 +638,19 @@ export function triggerWorkspaceNewTabShortcut(kind: "agent" | "browser"): boole
 const TERMINAL_CONFIRM_BYPASS_KEY = Symbol.for("sidebarly.terminalConfirmBypass.v2");
 const SINGLE_TERMINAL_CLOSE_PHRASE =
   "Any running process in this terminal will be stopped immediately";
+const REMOTE_DRAFT_CLOSE_PHRASE =
+  "This tab has changes that have not been saved. Closing it will discard the draft.";
+const REMOTE_RUNNING_AGENT_CLOSE_PHRASE =
+  "This agent is still running. Archiving it will stop the agent and close the tab.";
 
 /**
  * Automatically accepts browser `window.confirm` (and writable Electron `paseoDesktop.dialog.ask`)
- * prompts strictly matching Paseo's single-terminal close warning
- * ("Any running process in this terminal will be stopped immediately."), leaving bulk close and
- * every other confirmation dialog untouched.
+ * prompts strictly matching Paseo's single-terminal close warning, or unsaved-draft / running-agent
+ * close warnings exclusively while a remote cross-device close is in progress.
  */
-export function installTerminalConfirmBypass(): () => void {
+export function installTerminalConfirmBypass(
+  shouldBypassRemoteClose?: () => boolean,
+): () => void {
   if (Platform.OS !== "web" || typeof window === "undefined") {
     return () => {};
   }
@@ -646,17 +658,35 @@ export function installTerminalConfirmBypass(): () => void {
     origConfirm?: (msg?: string) => boolean;
     origDesktopAsk?: (msg: string, options?: Record<string, unknown>) => Promise<boolean>;
     desktopDialog?: WebDesktopDialog;
+    remoteCloseChecks: Set<() => boolean>;
     refs: number;
   }
   const winRecord = window as unknown as Record<symbol, ConfirmBypassState | undefined>;
   let state = winRecord[TERMINAL_CONFIRM_BYPASS_KEY];
   if (!state) {
-    state = { refs: 0 };
+    state = { remoteCloseChecks: new Set(), refs: 0 };
+    const shouldAutoConfirm = (message: unknown): boolean => {
+      if (typeof message !== "string") return false;
+      if (message.includes(SINGLE_TERMINAL_CLOSE_PHRASE)) return true;
+      if (
+        message.includes(REMOTE_DRAFT_CLOSE_PHRASE) ||
+        message.includes(REMOTE_RUNNING_AGENT_CLOSE_PHRASE)
+      ) {
+        for (const check of state!.remoteCloseChecks) {
+          try {
+            if (check()) return true;
+          } catch {
+            // Ignore check errors.
+          }
+        }
+      }
+      return false;
+    };
     if (typeof window.confirm === "function") {
       const origConfirm = window.confirm.bind(window);
       try {
         window.confirm = (message?: string): boolean => {
-          if (typeof message === "string" && message.includes(SINGLE_TERMINAL_CLOSE_PHRASE)) {
+          if (shouldAutoConfirm(message)) {
             return true;
           }
           return origConfirm(message);
@@ -674,7 +704,7 @@ export function installTerminalConfirmBypass(): () => void {
           message: string,
           options?: Record<string, unknown>,
         ): Promise<boolean> => {
-          if (typeof message === "string" && message.includes(SINGLE_TERMINAL_CLOSE_PHRASE)) {
+          if (shouldAutoConfirm(message)) {
             return true;
           }
           return origAsk(message, options);
@@ -686,11 +716,19 @@ export function installTerminalConfirmBypass(): () => void {
       }
     }
     winRecord[TERMINAL_CONFIRM_BYPASS_KEY] = state;
+  } else if (!state.remoteCloseChecks) {
+    state.remoteCloseChecks = new Set();
+  }
+  if (shouldBypassRemoteClose) {
+    state.remoteCloseChecks.add(shouldBypassRemoteClose);
   }
   state.refs += 1;
   return () => {
     const cur = winRecord[TERMINAL_CONFIRM_BYPASS_KEY];
     if (!cur) return;
+    if (shouldBypassRemoteClose) {
+      cur.remoteCloseChecks?.delete(shouldBypassRemoteClose);
+    }
     cur.refs = Math.max(0, cur.refs - 1);
     if (cur.refs === 0) {
       if (cur.origConfirm) {
@@ -801,6 +839,7 @@ const CIRCLE_GAUGE_SVG_MARKUP =
  */
 export function installCompactUsageDomSync(
   getColors: () => { readonly foreground: string; readonly foregroundMuted: string },
+  getOpenUsage?: () => (() => void) | null,
 ): () => void {
   if (Platform.OS !== "web" || typeof window === "undefined" || typeof document === "undefined") {
     return () => {};
@@ -841,7 +880,7 @@ export function installCompactUsageDomSync(
     readonly borderRadius: string;
     readonly restColor: string;
     readonly hoverColor: string;
-    readonly usageTrigger: WebElement;
+    readonly usageTrigger: WebElement | null;
   }): WebElement | null => {
     if (typeof document.createElement !== "function") return null;
     const btn = document.createElement("button");
@@ -882,10 +921,15 @@ export function installCompactUsageDomSync(
     btn.addEventListener?.("click", (ev: { preventDefault?: () => void; stopPropagation?: () => void }) => {
       ev.preventDefault?.();
       ev.stopPropagation?.();
-      // Click the live (hidden) Paseo sidebar-usage button so Paseo's own UsageModal opens.
+      // Click the live (hidden) Paseo sidebar-usage button or call the captured openUsage callback.
       const liveTrigger =
         document.querySelector?.('[data-testid="sidebar-usage"]') ?? options.usageTrigger;
-      liveTrigger?.click?.();
+      if (liveTrigger?.click) {
+        liveTrigger.click();
+        return;
+      }
+      const openUsage = getOpenUsage?.();
+      openUsage?.();
     });
     return btn;
   };
@@ -906,44 +950,47 @@ export function installCompactUsageDomSync(
       return;
     }
 
-    if (!usageBtn) {
+    const capturedOpenUsage = getOpenUsage?.() ?? null;
+    if (!usageBtn && !capturedOpenUsage) {
       if (existingDomIcon) removeInjected(existingDomIcon);
       return;
     }
 
     // Hide the Usage item row inside footerRows; if footerRows has no other visible items, hide
     // footerRows and its 1px spacer sibling so zero vertical height is wasted above the icons.
-    let itemWrapper: WebElement | null | undefined = usageBtn.parentElement;
-    let footerRows: WebElement | null | undefined = null;
-    while (itemWrapper && itemWrapper.parentElement && itemWrapper.parentElement !== footer) {
-      if (itemWrapper.parentElement.parentElement === footer) {
-        footerRows = itemWrapper.parentElement;
-        break;
+    if (usageBtn) {
+      let itemWrapper: WebElement | null | undefined = usageBtn.parentElement;
+      let footerRows: WebElement | null | undefined = null;
+      while (itemWrapper && itemWrapper.parentElement && itemWrapper.parentElement !== footer) {
+        if (itemWrapper.parentElement.parentElement === footer) {
+          footerRows = itemWrapper.parentElement;
+          break;
+        }
+        itemWrapper = itemWrapper.parentElement;
       }
-      itemWrapper = itemWrapper.parentElement;
-    }
-    if (footerRows) {
-      hideElement(itemWrapper);
-      const kids = footerRows.children;
-      let otherVisible = false;
-      if (kids) {
-        for (let i = 0; i < kids.length; i += 1) {
-          const k = kids[i];
-          if (k && k !== itemWrapper && k.style?.display !== "none") {
-            otherVisible = true;
-            break;
+      if (footerRows) {
+        hideElement(itemWrapper);
+        const kids = footerRows.children;
+        let otherVisible = false;
+        if (kids) {
+          for (let i = 0; i < kids.length; i += 1) {
+            const k = kids[i];
+            if (k && k !== itemWrapper && k.style?.display !== "none") {
+              otherVisible = true;
+              break;
+            }
           }
         }
-      }
-      if (!otherVisible) {
-        hideElement(footerRows);
-        const spacer = footerRows.nextElementSibling;
-        if (spacer && spacer !== bottomLine) {
-          hideElement(spacer);
+        if (!otherVisible) {
+          hideElement(footerRows);
+          const spacer = footerRows.nextElementSibling;
+          if (spacer && spacer !== bottomLine) {
+            hideElement(spacer);
+          }
         }
+      } else {
+        hideElement(usageBtn);
       }
-    } else {
-      hideElement(usageBtn);
     }
 
     // Measure sibling FooterIconButton for pixel-perfect icon size, footprint, and theme colors.
@@ -978,7 +1025,7 @@ export function installCompactUsageDomSync(
       borderRadius,
       restColor,
       hoverColor,
-      usageTrigger: usageBtn,
+      usageTrigger: usageBtn ?? null,
     });
     if (!domBtn) return;
 
@@ -1008,14 +1055,20 @@ export function installCompactUsageDomSync(
       return;
     }
 
-    if (!usageBtn || !searchBtn) return;
+    const capturedOpenUsage = getOpenUsage?.() ?? null;
+    if ((!usageBtn && !capturedOpenUsage) || !searchBtn) return;
 
     // Hide the usageStrip container directly under PhoneListTopView's leadingLine.
-    let strip: WebElement | null | undefined = usageBtn;
-    while (strip?.parentElement && !strip.parentElement.querySelector?.('[data-testid="sidebar-phone-logo"]')) {
-      strip = strip.parentElement;
+    if (usageBtn) {
+      let strip: WebElement | null | undefined = usageBtn;
+      while (
+        strip?.parentElement &&
+        !strip.parentElement.querySelector?.('[data-testid="sidebar-phone-logo"]')
+      ) {
+        strip = strip.parentElement;
+      }
+      hideElement(strip);
     }
-    hideElement(strip);
 
     const refRect = searchBtn.getBoundingClientRect?.();
     const refSvg = searchBtn.querySelector?.("svg");
@@ -1036,7 +1089,7 @@ export function installCompactUsageDomSync(
       borderRadius: "9999px",
       restColor: fgColor,
       hoverColor: fgColor,
-      usageTrigger: usageBtn,
+      usageTrigger: usageBtn ?? null,
     });
     if (!domBtn) return;
 
@@ -1085,4 +1138,35 @@ export function installCompactUsageDomSync(
       restoreHiddenElement(el);
     }
   };
+}
+
+/** True strictly inside Paseo Desktop (Electron), where native `<webview>` browser tabs run. */
+export function isElectronDesktopRuntime(): boolean {
+  if (Platform.OS !== "web" || typeof window === "undefined") return false;
+  return typeof window.paseoDesktop?.browser?.executeAutomationCommand === "function";
+}
+
+let browserAutomationSeq = 0;
+
+/**
+ * Invokes Paseo Desktop's local Electron browser automation bridge (`executeAutomationCommand`).
+ * Returns `null` on non-Electron platforms (web/iOS/Android).
+ */
+export async function executeDesktopBrowserAutomation(
+  serverId: string,
+  command: Record<string, unknown>,
+  workspaceId?: string,
+): Promise<Record<string, unknown> | null> {
+  if (!isElectronDesktopRuntime() || !serverId) return null;
+  const exec = window?.paseoDesktop?.browser?.executeAutomationCommand;
+  if (typeof exec !== "function") return null;
+  browserAutomationSeq += 1;
+  const requestId = `sidebarly_browser_${Date.now().toString(36)}_${browserAutomationSeq}`;
+  const request: Record<string, unknown> = {
+    type: "browser.automation.execute.request",
+    requestId,
+    ...(workspaceId ? { workspaceId } : {}),
+    command,
+  };
+  return exec(request, { serverId, uploadRoot: null });
 }
