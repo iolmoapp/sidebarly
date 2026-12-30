@@ -789,6 +789,7 @@ export const ProjectHeaderRow = memo(function ProjectHeaderRow({
 export const SectionHeaderRow = memo(function SectionHeaderRow({
   title,
   icon,
+  hostLabel = null,
   collapsed,
   collapsedUrgency,
   count,
@@ -807,6 +808,7 @@ export const SectionHeaderRow = memo(function SectionHeaderRow({
 }: {
   title: string;
   icon: string;
+  hostLabel?: string | null;
   collapsed: boolean;
   collapsedUrgency: RowUrgency;
   count: number;
@@ -831,7 +833,7 @@ export const SectionHeaderRow = memo(function SectionHeaderRow({
           <Icon name={icon} size={14} color={p.foregroundMuted} />
         </View>
       }
-      hostLabel={null}
+      hostLabel={hostLabel}
       collapsed={collapsed}
       collapsedUrgency={collapsedUrgency}
       workspaceCount={count}
@@ -853,6 +855,7 @@ export const SectionHeaderRow = memo(function SectionHeaderRow({
 
 export const ArchivedProjectHeaderRow = memo(function ArchivedProjectHeaderRow({
   title,
+  hostLabel = null,
   collapsed,
   workspaceCount,
   compact = false,
@@ -863,6 +866,7 @@ export const ArchivedProjectHeaderRow = memo(function ArchivedProjectHeaderRow({
   onContextMenu,
 }: {
   title: string;
+  hostLabel?: string | null;
   collapsed: boolean;
   workspaceCount: number;
   compact?: boolean;
@@ -876,7 +880,7 @@ export const ArchivedProjectHeaderRow = memo(function ArchivedProjectHeaderRow({
     <ProjectHeaderBase
       title={title}
       leadingIcon={null}
-      hostLabel={null}
+      hostLabel={hostLabel}
       collapsed={collapsed}
       collapsedUrgency="none"
       workspaceCount={workspaceCount}

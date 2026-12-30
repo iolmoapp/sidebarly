@@ -267,7 +267,10 @@ function HiddenProjectRow({
       }}
     >
       <Text style={{ flex: 1, color: p.foreground, fontSize: 13 }}>
-        {projectKey === "__sidebarly_ungrouped__" ? "Other" : projectKey}
+        {projectKey === "__sidebarly_ungrouped__" ||
+        projectKey.startsWith("__sidebarly_ungrouped__:")
+          ? "Other"
+          : projectKey}
       </Text>
       <Pressable
         accessibilityRole="button"

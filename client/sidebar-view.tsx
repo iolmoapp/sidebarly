@@ -157,8 +157,22 @@ import {
   useWorkspaceDraftTabs,
   type DraftTabEntry,
 } from "./workspace-layout";
+import {
+  fetchArchivedAcrossHosts,
+  invokeSidebarlyRpcForHost,
+  searchContentAcrossHosts,
+  useSidebarlyHostRegistryVersion,
+  type HostArchivedWorkspaceItem,
+} from "./host-rpc";
 
 const UNGROUPED_PROJECT_KEY = "__sidebarly_ungrouped__";
+const UNGROUPED_KEY_PREFIX = `${UNGROUPED_PROJECT_KEY}:`;
+function ungroupedKeyForHost(hostId: string): string {
+  return hostId ? `${UNGROUPED_KEY_PREFIX}${hostId}` : UNGROUPED_PROJECT_KEY;
+}
+function isUngroupedProjectKey(key: string): boolean {
+  return key === UNGROUPED_PROJECT_KEY || key.startsWith(UNGROUPED_KEY_PREFIX);
+}
 const PROMPT_SENTINEL = "{{{prompt}}}";
 
 /** Matches Paseo's `resolveTerminalProfileLaunch(profile, "")` prompt-arg stripping. */
@@ -224,12 +238,14 @@ interface ArchivedSessionTreeEntry {
 }
 
 interface ArchivedProjectGroup {
+  readonly groupKey: string;
+  readonly hostId: string;
   readonly projectId: string;
   readonly projectName: string;
   readonly projectRootPath: string;
   readonly createdAt: string;
   readonly lastActivityAt: string;
-  readonly workspaces: readonly (ArchivedWorkspaceItem & {
+  readonly workspaces: readonly (HostArchivedWorkspaceItem & {
     readonly visibleSessions: readonly ArchivedSessionTreeEntry[];
   })[];
 }
@@ -363,21 +379,157 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
   const { workspaceLayout, openScreen, openSettings } = useSidebarlyHost();
   const { settings, update } = useSidebarlyPrefs();
 
-  const listArchived = useRpc(listArchivedRpc);
-  const renameAgent = useRpc(renameAgentRpc);
-  const renameTerminal = useRpc(renameTerminalRpc);
-  const renameWorkspace = useRpc(renameWorkspaceRpc);
-  const restoreWorkspace = useRpc(restoreWorkspaceRpc);
-  const unarchiveAgent = useRpc(unarchiveAgentRpc);
-  const unarchiveWorkspaceSessions = useRpc(unarchiveWorkspaceSessionsRpc);
-  const deleteAgent = useRpc(deleteAgentRpc);
-  const pruneEmptyWorkspace = useRpc(pruneEmptyWorkspaceRpc);
-  const deleteWorkspace = useRpc(deleteWorkspaceRpc);
-  const deleteProject = useRpc(deleteProjectRpc);
-  const searchContent = useRpc(searchContentRpc);
+  const ownListArchived = useRpc(listArchivedRpc);
+  const ownRenameAgent = useRpc(renameAgentRpc);
+  const ownRenameTerminal = useRpc(renameTerminalRpc);
+  const ownRenameWorkspace = useRpc(renameWorkspaceRpc);
+  const ownRestoreWorkspace = useRpc(restoreWorkspaceRpc);
+  const ownUnarchiveAgent = useRpc(unarchiveAgentRpc);
+  const ownUnarchiveWorkspaceSessions = useRpc(unarchiveWorkspaceSessionsRpc);
+  const ownDeleteAgent = useRpc(deleteAgentRpc);
+  const ownPruneEmptyWorkspace = useRpc(pruneEmptyWorkspaceRpc);
+  const ownDeleteWorkspace = useRpc(deleteWorkspaceRpc);
+  const ownDeleteProject = useRpc(deleteProjectRpc);
+  const ownSearchContent = useRpc(searchContentRpc);
   const getNewTabMenu = useRpc(getNewTabMenuRpc);
-  const launchTerminal = useRpc(launchTerminalRpc);
+  const ownLaunchTerminal = useRpc(launchTerminalRpc);
   const browserRemoteCommand = useRpc(browserRemoteCommandRpc);
+  const hostRegistryVersion = useSidebarlyHostRegistryVersion();
+  const ownHostIdRef = useRef<string | null>(null);
+  const hostLabelByIdRef = useRef<ReadonlyMap<string, string>>(new Map());
+
+  const renameAgent = useCallback(
+    (input: Parameters<typeof ownRenameAgent>[0]) =>
+      invokeSidebarlyRpcForHost(
+        input.hostId,
+        renameAgentRpc,
+        input,
+        ownRenameAgent,
+        ownHostIdRef.current,
+        hostLabelByIdRef.current.get(input.hostId),
+      ),
+    [ownRenameAgent],
+  );
+  const renameTerminal = useCallback(
+    (input: Parameters<typeof ownRenameTerminal>[0]) =>
+      invokeSidebarlyRpcForHost(
+        input.hostId,
+        renameTerminalRpc,
+        input,
+        ownRenameTerminal,
+        ownHostIdRef.current,
+        hostLabelByIdRef.current.get(input.hostId),
+      ),
+    [ownRenameTerminal],
+  );
+  const renameWorkspace = useCallback(
+    (input: Parameters<typeof ownRenameWorkspace>[0]) =>
+      invokeSidebarlyRpcForHost(
+        input.hostId,
+        renameWorkspaceRpc,
+        input,
+        ownRenameWorkspace,
+        ownHostIdRef.current,
+        hostLabelByIdRef.current.get(input.hostId),
+      ),
+    [ownRenameWorkspace],
+  );
+  const restoreWorkspace = useCallback(
+    (input: Parameters<typeof ownRestoreWorkspace>[0]) =>
+      invokeSidebarlyRpcForHost(
+        input.hostId,
+        restoreWorkspaceRpc,
+        input,
+        ownRestoreWorkspace,
+        ownHostIdRef.current,
+        hostLabelByIdRef.current.get(input.hostId),
+      ),
+    [ownRestoreWorkspace],
+  );
+  const unarchiveAgent = useCallback(
+    (input: Parameters<typeof ownUnarchiveAgent>[0]) =>
+      invokeSidebarlyRpcForHost(
+        input.hostId,
+        unarchiveAgentRpc,
+        input,
+        ownUnarchiveAgent,
+        ownHostIdRef.current,
+        hostLabelByIdRef.current.get(input.hostId),
+      ),
+    [ownUnarchiveAgent],
+  );
+  const unarchiveWorkspaceSessions = useCallback(
+    (input: Parameters<typeof ownUnarchiveWorkspaceSessions>[0]) =>
+      invokeSidebarlyRpcForHost(
+        input.hostId,
+        unarchiveWorkspaceSessionsRpc,
+        input,
+        ownUnarchiveWorkspaceSessions,
+        ownHostIdRef.current,
+        hostLabelByIdRef.current.get(input.hostId),
+      ),
+    [ownUnarchiveWorkspaceSessions],
+  );
+  const deleteAgent = useCallback(
+    (input: Parameters<typeof ownDeleteAgent>[0]) =>
+      invokeSidebarlyRpcForHost(
+        input.hostId,
+        deleteAgentRpc,
+        input,
+        ownDeleteAgent,
+        ownHostIdRef.current,
+        hostLabelByIdRef.current.get(input.hostId),
+      ),
+    [ownDeleteAgent],
+  );
+  const pruneEmptyWorkspace = useCallback(
+    (input: Parameters<typeof ownPruneEmptyWorkspace>[0]) =>
+      invokeSidebarlyRpcForHost(
+        input.hostId,
+        pruneEmptyWorkspaceRpc,
+        input,
+        ownPruneEmptyWorkspace,
+        ownHostIdRef.current,
+        hostLabelByIdRef.current.get(input.hostId),
+      ),
+    [ownPruneEmptyWorkspace],
+  );
+  const deleteWorkspace = useCallback(
+    (input: Parameters<typeof ownDeleteWorkspace>[0]) =>
+      invokeSidebarlyRpcForHost(
+        input.hostId,
+        deleteWorkspaceRpc,
+        input,
+        ownDeleteWorkspace,
+        ownHostIdRef.current,
+        hostLabelByIdRef.current.get(input.hostId),
+      ),
+    [ownDeleteWorkspace],
+  );
+  const deleteProject = useCallback(
+    (input: Parameters<typeof ownDeleteProject>[0]) =>
+      invokeSidebarlyRpcForHost(
+        input.hostId,
+        deleteProjectRpc,
+        input,
+        ownDeleteProject,
+        ownHostIdRef.current,
+        hostLabelByIdRef.current.get(input.hostId),
+      ),
+    [ownDeleteProject],
+  );
+  const launchTerminal = useCallback(
+    (input: Parameters<typeof ownLaunchTerminal>[0]) =>
+      invokeSidebarlyRpcForHost(
+        input.hostId,
+        launchTerminalRpc,
+        input,
+        ownLaunchTerminal,
+        ownHostIdRef.current,
+        hostLabelByIdRef.current.get(input.hostId),
+      ),
+    [ownLaunchTerminal],
+  );
 
   const p = useMemo(() => buildPalette(theme), [theme]);
   const g = useMemo(
@@ -589,6 +741,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     for (const host of hosts) map.set(host.serverId, host.label);
     return map;
   }, [hosts]);
+  hostLabelByIdRef.current = hostLabelById;
   const multiHost = onlineHostIds.length > 1;
 
   // Archived data query + live daemon subscription for archived changes and lastUserMessageAt updates.
@@ -622,9 +775,10 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
   const canPruneEmptyActive = Boolean(workspaceLayout && onlineHostIds.length > 0);
 
   const archivedQuery = useQuery({
-    queryKey: ["sidebarly", "archived", archivedRev, canPruneEmptyActive],
+    queryKey: ["sidebarly", "archived", archivedRev, hostRegistryVersion, canPruneEmptyActive],
     queryFn: () =>
-      listArchived({
+      fetchArchivedAcrossHosts({
+        ownListArchived,
         protectedWorkspaceIds: getProtectedWorkspaceIdsRef.current(),
         pruneEmptyActive: canPruneEmptyActive,
       }),
@@ -654,12 +808,17 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
       debouncedQuery,
       settings.searchIncludeArchived,
       terminalScanKey,
+      hostRegistryVersion,
     ],
     queryFn: () =>
-      searchContent({
-        query: debouncedQuery,
-        includeArchived: settings.searchIncludeArchived,
-        terminalIds: allOpenTerminalIds,
+      searchContentAcrossHosts({
+        ownSearchContent,
+        ownHostId: ownHostIdRef.current,
+        input: {
+          query: debouncedQuery,
+          includeArchived: settings.searchIncludeArchived,
+          terminalIds: allOpenTerminalIds,
+        },
       }),
     enabled: settings.searchScope === "content" && debouncedQuery.length > 0,
     staleTime: 10_000,
@@ -681,6 +840,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
   // Track active tab in the focused workspace to highlight terminals and draft tabs accurately.
   const ownHostId =
     archivedQuery.data?.hostId ?? (onlineHostIds.length === 1 ? (onlineHostIds[0] ?? null) : null);
+  ownHostIdRef.current = ownHostId;
   const focusedTab = useFocusedTab(active.workspace, ownHostId);
   const activeWorkspaceKey = active.workspace?.key ?? null;
   const activeTerminalId =
@@ -1093,7 +1253,8 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
   const workspaceGroups = useWorkspaces({
     where: (ws) => !ws.background,
     orderBy: workspaceNameComparator,
-    groupBy: (ws) => ws.project?.key ?? UNGROUPED_PROJECT_KEY,
+    groupBy: (ws) =>
+      ws.project?.key ?? (multiHost ? ungroupedKeyForHost(ws.ref.hostId) : UNGROUPED_PROJECT_KEY),
   });
 
   const { activeWorkspaceRefById, activeWorkspaceRefByKey, projectKeyByWorkspaceKey } =
@@ -1306,7 +1467,8 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
       urgencyRank(workspaceIndicatorToUrgency(b.indicator)) -
       urgencyRank(workspaceIndicatorToUrgency(a.indicator)),
     groupBy: (ws) => ({
-      key: ws.project?.key ?? UNGROUPED_PROJECT_KEY,
+      key:
+        ws.project?.key ?? (multiHost ? ungroupedKeyForHost(ws.ref.hostId) : UNGROUPED_PROJECT_KEY),
       title: ws.indicator,
     }),
   });
@@ -2338,12 +2500,12 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
       pushProject(ref.key, ref, wsList);
     }
 
-    const ungroupedWs = workspacesByProjectMap.get(UNGROUPED_PROJECT_KEY);
-    if (ungroupedWs && ungroupedWs.length > 0 && !hiddenSet.has(UNGROUPED_PROJECT_KEY)) {
-      pushProject(UNGROUPED_PROJECT_KEY, null, ungroupedWs);
-    }
     for (const [projKey, wsList] of workspacesByProjectMap) {
-      if (projKey === UNGROUPED_PROJECT_KEY || seen.has(projKey) || hiddenSet.has(projKey)) {
+      if (seen.has(projKey) || wsList.length === 0) continue;
+      if (hiddenSet.has(projKey)) continue;
+      if (isUngroupedProjectKey(projKey)) {
+        if (hiddenSet.has(UNGROUPED_PROJECT_KEY)) continue;
+        pushProject(projKey, null, wsList);
         continue;
       }
       pushProject(projKey, projectRefByKey.get(projKey) ?? null, wsList);
@@ -2351,14 +2513,16 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
 
     if (settings.projectSort === "alpha-desc") {
       visible.sort((a, b) => {
-        if (a.key === UNGROUPED_PROJECT_KEY) return 1;
-        if (b.key === UNGROUPED_PROJECT_KEY) return -1;
+        const aUngrouped = isUngroupedProjectKey(a.key);
+        const bUngrouped = isUngroupedProjectKey(b.key);
+        if (aUngrouped !== bUngrouped) return aUngrouped ? 1 : -1;
         return b.origIdx - a.origIdx;
       });
     } else if (settings.projectSort === "temporal-desc") {
       visible.sort((a, b) => {
-        if (a.key === UNGROUPED_PROJECT_KEY) return 1;
-        if (b.key === UNGROUPED_PROJECT_KEY) return -1;
+        const aUngrouped = isUngroupedProjectKey(a.key);
+        const bUngrouped = isUngroupedProjectKey(b.key);
+        if (aUngrouped !== bUngrouped) return aUngrouped ? 1 : -1;
         if (a.hasActiveTabs !== b.hasActiveTabs) return a.hasActiveTabs ? -1 : 1;
         if (a.hasActiveTabs && b.hasActiveTabs) {
           if (a.lastActivityAt && b.lastActivityAt && a.lastActivityAt !== b.lastActivityAt) {
@@ -2375,8 +2539,9 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
       });
     } else if (settings.projectSort === "temporal-asc") {
       visible.sort((a, b) => {
-        if (a.key === UNGROUPED_PROJECT_KEY) return 1;
-        if (b.key === UNGROUPED_PROJECT_KEY) return -1;
+        const aUngrouped = isUngroupedProjectKey(a.key);
+        const bUngrouped = isUngroupedProjectKey(b.key);
+        if (aUngrouped !== bUngrouped) return aUngrouped ? 1 : -1;
         if (a.hasActiveTabs !== b.hasActiveTabs) return a.hasActiveTabs ? -1 : 1;
         if (a.hasActiveTabs && b.hasActiveTabs) {
           if (a.lastActivityAt && b.lastActivityAt && a.lastActivityAt !== b.lastActivityAt) {
@@ -2423,10 +2588,12 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     const byProject = new Map<
       string,
       {
+        groupKey: string;
+        hostId: string;
         projectId: string;
         projectName: string;
         projectRootPath: string;
-        workspaces: (ArchivedWorkspaceItem & {
+        workspaces: (HostArchivedWorkspaceItem & {
           visibleSessions: readonly ArchivedSessionTreeEntry[];
         })[];
       }
@@ -2454,17 +2621,21 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
 
       if (isSearching && visibleSessions.length === 0) continue;
 
-      let proj = byProject.get(ws.projectId);
+      const wsHostId = ws.hostId || archivedHostId;
+      const groupKey = `${wsHostId}${KEY_SEP}${ws.projectId}`;
+      let proj = byProject.get(groupKey);
       if (!proj) {
         proj = {
+          groupKey,
+          hostId: wsHostId,
           projectId: ws.projectId,
           projectName: ws.projectName,
           projectRootPath: ws.projectRootPath,
           workspaces: [],
         };
-        byProject.set(ws.projectId, proj);
+        byProject.set(groupKey, proj);
       }
-      proj.workspaces.push({ ...ws, visibleSessions });
+      proj.workspaces.push({ ...ws, hostId: wsHostId, visibleSessions });
     }
 
     const groups: ArchivedProjectGroup[] = [];
@@ -2524,6 +2695,8 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
       }, "");
 
       groups.push({
+        groupKey: proj.groupKey,
+        hostId: proj.hostId,
         projectId: proj.projectId,
         projectName: proj.projectName,
         projectRootPath: proj.projectRootPath,
@@ -2667,7 +2840,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
       for (const proj of orderedProjects) {
         for (const ws of proj.workspaces) allWsKeys.push(ws.key);
       }
-      const allArchProjIds = archivedProjects.map((proj) => proj.projectId);
+      const allArchProjIds = archivedProjects.map((proj) => proj.groupKey);
       const allArchWsIds: string[] = [];
       for (const proj of archivedProjects) {
         for (const ws of proj.workspaces) allArchWsIds.push(ws.workspaceId);
@@ -3302,10 +3475,11 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
   );
 
   const handleRestoreWorkspace = useCallback(
-    async (wsId: string, name: string) => {
-      if (!archivedHostId) return;
+    async (hostId: string, wsId: string, name: string) => {
+      const targetHostId = hostId || archivedHostId;
+      if (!targetHostId) return;
       try {
-        await restoreWorkspace({ hostId: archivedHostId, workspaceId: wsId });
+        await restoreWorkspace({ hostId: targetHostId, workspaceId: wsId });
         invalidateArchived();
         toast.show(`Unarchived workspace ${name}`);
       } catch (err) {
@@ -3316,13 +3490,14 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
   );
 
   const runUnarchiveWorkspaceSessions = useCallback(
-    async (ws: ArchivedWorkspaceItem, displayName: string) => {
-      if (!archivedHostId) return;
+    async (ws: HostArchivedWorkspaceItem, displayName: string) => {
+      const targetHostId = ws.hostId || archivedHostId;
+      if (!targetHostId) return;
       const agentIds = ws.sessions.map((s) => s.id);
       if (agentIds.length === 0) return;
       try {
         const res = await unarchiveWorkspaceSessions({
-          hostId: archivedHostId,
+          hostId: targetHostId,
           workspaceId: ws.workspaceId,
           agentIds,
         });
@@ -3347,9 +3522,9 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
   );
 
   const handleUnarchiveWorkspace = useCallback(
-    (ws: ArchivedWorkspaceItem, displayName: string) => {
+    (ws: HostArchivedWorkspaceItem, displayName: string) => {
       if (ws.isWorkspaceArchived) {
-        void handleRestoreWorkspace(ws.workspaceId, displayName);
+        void handleRestoreWorkspace(ws.hostId, ws.workspaceId, displayName);
         return;
       }
       const count = ws.sessions.length;
@@ -3370,12 +3545,13 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
   );
 
   const handleUnarchiveSession = useCallback(
-    async (ws: ArchivedWorkspaceItem, session: ArchivedSessionItem) => {
-      if (!archivedHostId) return;
+    async (ws: HostArchivedWorkspaceItem, session: ArchivedSessionItem) => {
+      const targetHostId = ws.hostId || archivedHostId;
+      if (!targetHostId) return;
       const title = session.title?.trim() || "Untitled session";
       try {
         await unarchiveAgent({
-          hostId: archivedHostId,
+          hostId: targetHostId,
           agentId: session.id,
           workspaceId: ws.workspaceId,
           isWorkspaceArchived: ws.isWorkspaceArchived,
@@ -3395,7 +3571,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
   );
 
   const promptRenameArchivedWorkspace = useCallback(
-    (ws: ArchivedWorkspaceItem, info: { title: string; rawName: string }) => {
+    (ws: HostArchivedWorkspaceItem, info: { title: string; rawName: string }) => {
       const liveRef = !ws.isWorkspaceArchived
         ? (activeWorkspaceRefById.get(ws.workspaceId) ?? null)
         : null;
@@ -3403,7 +3579,8 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
         promptRenameActiveWorkspace(liveRef, { title: info.title, name: info.rawName });
         return;
       }
-      if (!archivedHostId) return;
+      const targetHostId = ws.hostId || archivedHostId;
+      if (!targetHostId) return;
       setRenameDialog({
         modalTitle: "Rename workspace",
         currentName: info.title,
@@ -3413,7 +3590,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
         onSave: async (nextTitle) => {
           try {
             await renameWorkspace({
-              hostId: archivedHostId,
+              hostId: targetHostId,
               workspaceId: ws.workspaceId,
               title: nextTitle,
             });
@@ -3523,8 +3700,9 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
   );
 
   const promptDeleteArchivedSession = useCallback(
-    (session: ArchivedSessionItem) => {
-      if (!archivedHostId) return;
+    (wsHostId: string, session: ArchivedSessionItem) => {
+      const targetHostId = wsHostId || archivedHostId;
+      if (!targetHostId) return;
       const title = session.title?.trim() || "Untitled session";
       setConfirmDialog({
         title: "Delete archived session permanently",
@@ -3534,7 +3712,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
         onConfirm: async () => {
           try {
             const res = await deleteAgent({
-              hostId: archivedHostId,
+              hostId: targetHostId,
               agentId: session.id,
               workspaceId: session.workspaceId,
               protectedWorkspaceIds: getProtectedWorkspaceIdsRef.current(),
@@ -3583,8 +3761,9 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
   );
 
   const promptDeleteArchivedWorkspace = useCallback(
-    (ws: ArchivedWorkspaceItem, displayName: string) => {
-      if (!archivedHostId) return;
+    (ws: HostArchivedWorkspaceItem, displayName: string) => {
+      const targetHostId = ws.hostId || archivedHostId;
+      if (!targetHostId) return;
       const count = ws.sessions.length;
       const isLabel = !ws.isWorkspaceArchived;
       setConfirmDialog({
@@ -3597,7 +3776,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
         onConfirm: async () => {
           try {
             await deleteWorkspace({
-              hostId: archivedHostId,
+              hostId: targetHostId,
               workspaceId: ws.workspaceId,
               mode: isLabel ? "archived-label" : "archived-workspace",
             });
@@ -3670,7 +3849,8 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
 
   const promptDeleteArchivedProject = useCallback(
     (proj: ArchivedProjectGroup) => {
-      if (!archivedHostId) return;
+      const targetHostId = proj.hostId || archivedHostId;
+      if (!targetHostId) return;
       const isActiveLabel =
         activeProjectIdsSet.has(proj.projectId) ||
         proj.workspaces.some((w) => !w.isWorkspaceArchived);
@@ -3688,7 +3868,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
         onConfirm: async () => {
           try {
             await deleteProject({
-              hostId: archivedHostId,
+              hostId: targetHostId,
               projectId: proj.projectId,
               mode: "archived",
               workspaces: proj.workspaces.map((w) => ({
@@ -4145,7 +4325,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     (
       x: number,
       y: number,
-      ws: ArchivedWorkspaceItem,
+      ws: HostArchivedWorkspaceItem,
       info: { title: string; rawName: string; directory: string },
     ) => {
       const items: ContextMenuItem[] = [
@@ -4200,7 +4380,8 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
   );
 
   const openArchivedSessionContextMenu = useCallback(
-    (x: number, y: number, ws: ArchivedWorkspaceItem, session: ArchivedSessionItem) => {
+    (x: number, y: number, ws: HostArchivedWorkspaceItem, session: ArchivedSessionItem) => {
+      const targetHostId = ws.hostId || archivedHostId;
       const title = session.title?.trim() || "Untitled session";
       const items: ContextMenuItem[] = [
         {
@@ -4208,7 +4389,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
           label: "Rename session…",
           icon: "Pencil",
           onPress: () => {
-            if (archivedHostId) promptRenameSession(archivedHostId, session.id, title);
+            if (targetHostId) promptRenameSession(targetHostId, session.id, title);
           },
         },
         {
@@ -4229,7 +4410,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
           label: "Delete session…",
           icon: "Trash2",
           danger: true,
-          onPress: () => promptDeleteArchivedSession(session),
+          onPress: () => promptDeleteArchivedSession(targetHostId, session),
         },
       ];
       setMenu({ title, x, y, items });
@@ -4880,8 +5061,9 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
 
         {visibleProjects.map((proj) => {
           const isCollapsed = !isFiltering && collapsedProjectsSet.has(proj.key);
+          const projHostId = proj.ref?.hostId ?? proj.workspaces[0]?.hostId ?? null;
           const hostLabel =
-            multiHost && proj.ref ? (hostLabelById.get(proj.ref.hostId) ?? null) : null;
+            multiHost && projHostId ? (hostLabelById.get(projHostId) ?? null) : null;
           const urgency = projectUrgencyMap.get(proj.key) ?? "none";
           const isProjPinned = Boolean(settings.manualProjectPins[proj.key]);
           const canDragProjects =
@@ -4993,6 +5175,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
                 <SectionHeaderRow
                   title="Other"
                   icon="Folder"
+                  hostLabel={hostLabel}
                   collapsed={isCollapsed}
                   collapsedUrgency={urgency}
                   count={proj.workspaces.length}
@@ -5091,17 +5274,20 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
               <View style={{ gap: g.sectionGap }}>
                 {archivedProjects.map((proj) => {
                   const projCollapsed =
-                    !isSearching && collapsedArchivedProjectsSet.has(proj.projectId);
+                    !isSearching && collapsedArchivedProjectsSet.has(proj.groupKey);
+                  const archHostLabel =
+                    multiHost && proj.hostId ? (hostLabelById.get(proj.hostId) ?? null) : null;
                   return (
-                    <View key={`arch-proj:${proj.projectId}`} style={{ gap: g.rowGap }}>
+                    <View key={`arch-proj:${proj.groupKey}`} style={{ gap: g.rowGap }}>
                       <ArchivedProjectHeaderRow
                         title={proj.projectName}
+                        hostLabel={archHostLabel}
                         collapsed={projCollapsed}
                         workspaceCount={proj.workspaces.length}
                         compact={layout.compact}
                         g={g}
                         p={p}
-                        onToggle={() => toggleArchivedProject(proj.projectId)}
+                        onToggle={() => toggleArchivedProject(proj.groupKey)}
                         onDelete={() => promptDeleteArchivedProject(proj)}
                         onContextMenu={(x, y) => openArchivedProjectContextMenu(x, y, proj)}
                       />
@@ -5144,7 +5330,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
                                   p={p}
                                   onPress={() => {
                                     if (ws.visibleSessions.length === 0 && ws.isWorkspaceArchived) {
-                                      void handleRestoreWorkspace(ws.workspaceId, ws.name);
+                                      void handleRestoreWorkspace(ws.hostId, ws.workspaceId, ws.name);
                                     } else {
                                       toggleArchivedWorkspace(ws.workspaceId);
                                     }
@@ -5170,7 +5356,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
                                       return (
                                         <ArchivedSessionRow
                                           key={`arch-s:${s.id}`}
-                                          hostId={archivedHostId}
+                                          hostId={ws.hostId || archivedHostId}
                                           provider={s.provider}
                                           title={title}
                                           depth={entry.depth}
@@ -5179,13 +5365,16 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
                                           g={g}
                                           p={p}
                                           onRename={() => {
-                                            if (archivedHostId) {
-                                              promptRenameSession(archivedHostId, s.id, title);
+                                            const hId = ws.hostId || archivedHostId;
+                                            if (hId) {
+                                              promptRenameSession(hId, s.id, title);
                                             }
                                           }}
                                           onCopyId={() => copyWithToast(s.id, "agent ID")}
                                           onUnarchive={() => void handleUnarchiveSession(ws, s)}
-                                          onDelete={() => promptDeleteArchivedSession(s)}
+                                          onDelete={() =>
+                                            promptDeleteArchivedSession(ws.hostId || archivedHostId, s)
+                                          }
                                           onContextMenu={(x, y) =>
                                             openArchivedSessionContextMenu(x, y, ws, s)
                                           }

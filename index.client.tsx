@@ -7,6 +7,7 @@ import type {
 } from "@getpaseo/plugin/client";
 import { startBrowserSync } from "./client/browser-sync";
 import { startCrossDeviceSync } from "./client/cross-device-sync";
+import { registerSidebarlyHostClient } from "./client/host-rpc";
 import {
   REMOTE_BROWSER_PANEL_ID,
   RemoteBrowserPanel,
@@ -24,6 +25,7 @@ import { SidebarlyHostContext, extractHostContext } from "./client/workspace-lay
 
 export default function contribute(client: PluginClientContext) {
   const hostContext = extractHostContext(client);
+  const stopHostRegistry = registerSidebarlyHostClient(client);
   const stopWorkspaceLauncher = installWorkspaceLauncher(client);
   const stopCrossDeviceSync = startCrossDeviceSync(client);
   const stopBrowserSync = startBrowserSync(client);
@@ -53,6 +55,7 @@ export default function contribute(client: PluginClientContext) {
   }
 
   const cleanups = [
+    stopHostRegistry,
     stopBrowserSync,
     stopCrossDeviceSync,
     stopWorkspaceLauncher,
