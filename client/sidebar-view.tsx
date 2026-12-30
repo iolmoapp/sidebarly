@@ -158,6 +158,11 @@ import {
   type DraftTabEntry,
 } from "./workspace-layout";
 import {
+  clearChatSearch,
+  requestChatSearchJump,
+  setChatSearchTheme,
+} from "./chat-search-nav";
+import {
   fetchArchivedAcrossHosts,
   invokeSidebarlyRpcForHost,
   searchContentAcrossHosts,
@@ -2882,6 +2887,22 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     [toast],
   );
 
+  const openAgentWithSearch = useCallback(
+    (ref: AgentRef) => {
+      if (settings.searchScope === "content" && trimmedQuery.length > 0) {
+        requestChatSearchJump({
+          agentId: ref.id,
+          hostId: ref.hostId,
+          query: trimmedQuery,
+        });
+      } else {
+        clearChatSearch();
+      }
+      navigation.openAgent(ref);
+    },
+    [navigation, settings.searchScope, trimmedQuery],
+  );
+
   const openTopStatusSession = useCallback(
     (entry: {
       readonly ref: AgentRef;
@@ -2906,9 +2927,9 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
           };
         });
       }
-      navigation.openAgent(entry.ref);
+      openAgentWithSearch(entry.ref);
     },
-    [update, navigation],
+    [update, openAgentWithSearch],
   );
 
   const togglePinWorkspace = useCallback(
@@ -3092,13 +3113,21 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     [paseo, toast, unpinManualTab, activeWorkspaceRefByKey, requestPruneIfEmpty],
   );
 
-  // Sync live Paseo theme colors to Sidebarly's compact Usage sidebar icons (desktop & mobile).
+  // Sync live Paseo theme colors to Sidebarly's compact Usage sidebar icons & chat search navigator.
   useEffect(() => {
     registerSidebarThemeColors({
       foreground: p.foreground,
       foregroundMuted: p.foregroundMuted,
     });
-  }, [p.foreground, p.foregroundMuted]);
+    setChatSearchTheme({
+      surface1: p.surface1,
+      surface2: p.surface2,
+      border: p.border,
+      foreground: p.foreground,
+      foregroundMuted: p.foregroundMuted,
+      accent: p.accent,
+    });
+  }, [p.surface1, p.surface2, p.border, p.foreground, p.foregroundMuted, p.accent]);
 
   // Bridge top-bar terminal × close directly to the sidebar trash-can killTerminal handler.
   useEffect(() => {
@@ -4064,7 +4093,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
           id: "open-session",
           label: "Open session",
           icon: "MessageSquare",
-          onPress: () => navigation.openAgent(agentRef),
+          onPress: () => openAgentWithSearch(agentRef),
         },
       ];
       if (info.pinned) {
@@ -4539,7 +4568,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
             compact={layout.compact}
             g={g}
             p={p}
-            onPress={() => navigation.openAgent(row.ref)}
+            onPress={() => openAgentWithSearch(row.ref)}
             onUnpin={() => unpinManualTab(wsRef.key, row.itemKey)}
             onRename={(title) => promptRenameSession(row.ref.hostId, row.ref.id, title)}
             onCopyId={(id) => copyWithToast(id, "agent ID")}

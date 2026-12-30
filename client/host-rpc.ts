@@ -6,6 +6,7 @@ import { useSyncExternalStore } from "react";
 import {
   archivedChangedSub,
   listArchivedRpc,
+  searchAgentMatchesRpc,
   searchContentRpc,
   type ArchivedWorkspaceItem,
 } from "../shared/rpc";
@@ -304,4 +305,22 @@ export async function searchContentAcrossHosts(params: {
     agentIds: [...agentIds],
     terminalIds: [...terminalIds],
   };
+}
+
+export async function searchAgentMatchesForHost(params: {
+  hostId: string;
+  agentId: string;
+  query: string;
+  ownSearchAgentMatches: (
+    input: RpcInput<typeof searchAgentMatchesRpc>,
+  ) => Promise<RpcOutput<typeof searchAgentMatchesRpc>>;
+  ownHostId: string | null;
+}): Promise<RpcOutput<typeof searchAgentMatchesRpc>> {
+  return invokeSidebarlyRpcForHost(
+    params.hostId,
+    searchAgentMatchesRpc,
+    { hostId: params.hostId, agentId: params.agentId, query: params.query },
+    params.ownSearchAgentMatches,
+    params.ownHostId,
+  );
 }

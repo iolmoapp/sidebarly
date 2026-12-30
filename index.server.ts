@@ -20,6 +20,7 @@ import {
   renameTerminalRpc,
   renameWorkspaceRpc,
   restoreWorkspaceRpc,
+  searchAgentMatchesRpc,
   searchContentRpc,
   syncBrowserTabsRpc,
   syncDraftTabRpc,
@@ -378,6 +379,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(deleteWorkspaceRpc, handlers.handleDeleteWorkspace);
   server.handle(deleteProjectRpc, handlers.handleDeleteProject);
   server.handle(searchContentRpc, handlers.handleSearchContent);
+  server.handle(searchAgentMatchesRpc, handlers.handleSearchAgentMatches);
   server.handle(getNewTabMenuRpc, handlers.handleGetNewTabMenu);
   server.handle(launchTerminalRpc, handlers.handleLaunchTerminal);
   server.handle(syncBrowserTabsRpc, async (input) => {

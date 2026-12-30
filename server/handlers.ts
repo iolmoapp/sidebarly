@@ -17,7 +17,9 @@ import type {
   renameTerminalRpc,
   renameWorkspaceRpc,
   restoreWorkspaceRpc,
+  searchAgentMatchesRpc,
   searchContentRpc,
+  ChatSearchMatch,
   unarchiveAgentRpc,
   unarchiveWorkspaceSessionsRpc,
 } from "../shared/rpc";
@@ -1369,6 +1371,224 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
     return { agentIds, terminalIds };
   }
 
+  async function handleSearchAgentMatches(
+    input: RpcInput<typeof searchAgentMatchesRpc>,
+  ): Promise<RpcOutput<typeof searchAgentMatchesRpc>> {
+    const trimmed = input.query.trim();
+    const terms = splitSearchTerms(trimmed);
+    if (!trimmed || terms.length === 0) {
+      return { totalMatches: 0, matches: [] };
+    }
+
+    let sqlite: SqliteModule;
+    try {
+      const moduleName = "node:sqlite";
+      sqlite = (await import(moduleName)) as unknown as SqliteModule;
+    } catch {
+      return { totalMatches: 0, matches: [] };
+    }
+
+    const dbPath = path.join(resolvePaseoHome(), "paseo.db");
+    let db: SqliteDatabase | null = null;
+    try {
+      db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
+      const scopeRows = db
+        .prepare(
+          "SELECT id FROM timeline_scopes WHERE agent_id = ? AND subagent_id IS NULL ORDER BY id ASC",
+        )
+        .all(input.agentId);
+      const scopeIds = scopeRows
+        .map((r) => r.id)
+        .filter((id): id is number => typeof id === "number" || typeof id === "string");
+      if (scopeIds.length === 0) {
+        return { totalMatches: 0, matches: [] };
+      }
+
+      const placeholders = scopeIds.map(() => "?").join(", ");
+      const rowSql = `
+        SELECT scope_id, seq_start, item_type, row
+        FROM timeline_rows
+        WHERE scope_id IN (${placeholders})
+          AND retired_by IS NULL
+          AND item_type IN ('user_message', 'assistant_message', 'error', 'plugin')
+        ORDER BY scope_id ASC, seq_start ASC
+      `;
+      const timelineRows = db.prepare(rowSql).all(...scopeIds);
+
+      const textSql = `
+        SELECT scope_id, seq_start, text_json
+        FROM timeline_text
+        WHERE scope_id IN (${placeholders})
+        ORDER BY scope_id ASC, seq_start ASC, seq ASC
+      `;
+      const textRows = db.prepare(textSql).all(...scopeIds);
+      const chunksByKey = new Map<string, string[]>();
+      for (const tr of textRows) {
+        const key = `${String(tr.scope_id)}:${String(tr.seq_start)}`;
+        let chunk = "";
+        if (typeof tr.text_json === "string") {
+          try {
+            const parsed = JSON.parse(tr.text_json);
+            chunk = typeof parsed === "string" ? parsed : String(parsed ?? "");
+          } catch {
+            chunk = tr.text_json;
+          }
+        }
+        if (!chunk) continue;
+        let list = chunksByKey.get(key);
+        if (!list) {
+          list = [];
+          chunksByKey.set(key, list);
+        }
+        list.push(chunk);
+      }
+
+      interface RowCandidate {
+        readonly seq: number;
+        readonly messageId: string | null;
+        readonly itemType: string;
+        readonly text: string;
+      }
+
+      const candidates: RowCandidate[] = [];
+      for (const r of timelineRows) {
+        const seq = typeof r.seq_start === "number" ? r.seq_start : Number(r.seq_start ?? 0);
+        const itemType = typeof r.item_type === "string" ? r.item_type : "assistant_message";
+        let messageId: string | null = null;
+        let inlineText = "";
+        if (typeof r.row === "string") {
+          try {
+            const parsed = JSON.parse(r.row) as {
+              item?: {
+                text?: unknown;
+                message?: unknown;
+                messageId?: unknown;
+                id?: unknown;
+                data?: { text?: unknown; source?: unknown };
+              };
+            };
+            const item = parsed?.item;
+            if (item) {
+              if (typeof item.id === "string" && item.id) {
+                messageId = item.id;
+              } else if (typeof (item as { clientMessageId?: unknown }).clientMessageId === "string" && (item as { clientMessageId?: string }).clientMessageId) {
+                messageId = (item as { clientMessageId: string }).clientMessageId;
+              } else if (typeof item.messageId === "string" && item.messageId) {
+                messageId = item.messageId;
+              }
+              if (typeof item.text === "string" && item.text) {
+                inlineText = item.text;
+              } else if (typeof item.message === "string" && item.message) {
+                inlineText = item.message;
+              } else if (itemType === "plugin" && typeof item.data?.text === "string") {
+                inlineText = item.data.text;
+              }
+            }
+          } catch {
+            // Ignore malformed row JSON.
+          }
+        }
+        const key = `${String(r.scope_id)}:${String(r.seq_start)}`;
+        const streamed = chunksByKey.get(key)?.join("") ?? "";
+        const combined =
+          inlineText && streamed
+            ? inlineText.includes(streamed)
+              ? inlineText
+              : streamed.includes(inlineText)
+                ? streamed
+                : `${inlineText}\n${streamed}`
+            : inlineText || streamed;
+        if (!combined.trim()) continue;
+        candidates.push({ seq, messageId, itemType, text: combined });
+      }
+
+      const MAX_MATCHES = 500;
+      const lowerPhrase = trimmed.toLowerCase();
+      const normalizeForMarkdownSearch = (s: string): string =>
+        s.replace(/[`*_~]+/g, "").replace(/\s+/g, " ");
+      const normalizedPhrase = normalizeForMarkdownSearch(lowerPhrase).trim();
+
+      const collectForNeedles = (
+        poolCandidates: readonly RowCandidate[],
+        needles: readonly string[],
+        useNormalizedText: boolean,
+      ): ChatSearchMatch[] => {
+        const out: ChatSearchMatch[] = [];
+        for (const cand of poolCandidates) {
+          if (out.length >= MAX_MATCHES) break;
+          const haystack = useNormalizedText
+            ? normalizeForMarkdownSearch(cand.text)
+            : cand.text;
+          const lower = haystack.toLowerCase();
+          const hits: Array<{ pos: number; len: number }> = [];
+          for (const needle of needles) {
+            if (!needle) continue;
+            let idx = lower.indexOf(needle, 0);
+            while (idx !== -1) {
+              hits.push({ pos: idx, len: needle.length });
+              idx = lower.indexOf(needle, idx + Math.max(1, needle.length));
+              if (hits.length >= 200) break;
+            }
+          }
+          if (hits.length === 0) continue;
+          hits.sort((a, b) => a.pos - b.pos || b.len - a.len);
+          // Deduplicate overlapping hits when scanning multiple terms.
+          let lastEnd = -1;
+          let occ = 0;
+          for (const h of hits) {
+            if (h.pos < lastEnd) continue;
+            lastEnd = h.pos + h.len;
+            const start = Math.max(0, h.pos - 32);
+            const end = Math.min(haystack.length, h.pos + h.len + 48);
+            const snippet = haystack.slice(start, end).replace(/\s+/g, " ").trim();
+            out.push({
+              seq: cand.seq,
+              messageId: cand.messageId,
+              itemType: cand.itemType,
+              occurrenceInMessage: occ,
+              matchedText: haystack.slice(h.pos, h.pos + h.len),
+              snippet,
+            });
+            occ += 1;
+            if (out.length >= MAX_MATCHES) break;
+          }
+        }
+        return out;
+      };
+
+      let matches = collectForNeedles(candidates, [lowerPhrase], false);
+      if (matches.length === 0 && normalizedPhrase) {
+        matches = collectForNeedles(candidates, [normalizedPhrase], true);
+      }
+      if (matches.length === 0 && terms.length > 1) {
+        // Prefer messages that contain every term; skip tiny <=2-char filler tokens when longer ones exist.
+        const allTermsPool = candidates.filter((c) => {
+          const lower = c.text.toLowerCase();
+          return terms.every((t) => lower.includes(t));
+        });
+        const meaningfulTerms = terms.filter((t) => t.length >= 3);
+        const searchTerms = meaningfulTerms.length > 0 ? meaningfulTerms : terms;
+        matches = collectForNeedles(
+          allTermsPool.length > 0 ? allTermsPool : candidates,
+          searchTerms,
+          false,
+        );
+      }
+      return {
+        totalMatches: matches.length,
+        matches,
+      };
+    } catch {
+      return { totalMatches: 0, matches: [] };
+    } finally {
+      try {
+        db?.close();
+      } catch {
+        // Ignore close errors.
+      }
+    }
+  }
+
   async function handleGetNewTabMenu(): Promise<RpcOutput<typeof getNewTabMenuRpc>> {
     const home = resolvePaseoHome();
 
@@ -1635,6 +1855,7 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
     handleDeleteProject,
     handleListArchived,
     handleSearchContent,
+    handleSearchAgentMatches,
     handleGetNewTabMenu,
     handleLaunchTerminal,
   };

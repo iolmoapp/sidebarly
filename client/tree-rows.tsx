@@ -2068,8 +2068,6 @@ function ArchivedWorkspaceRowContent({
             onButtonHoverChange={setChildHover}
             p={p}
           />
-        ) : isWorkspaceArchived ? (
-          <Icon name="Archive" size={11} color={p.foregroundDim} />
         ) : null}
         {collapsed && childCount > 0 ? (
           <View

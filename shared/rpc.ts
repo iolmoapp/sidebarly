@@ -188,6 +188,30 @@ export const searchContentRpc = defineRpc({
   }),
 });
 
+export const chatSearchMatchSchema = z.object({
+  seq: z.number(),
+  messageId: z.string().nullable(),
+  itemType: z.string(),
+  occurrenceInMessage: z.number(),
+  matchedText: z.string(),
+  snippet: z.string(),
+});
+
+export type ChatSearchMatch = z.infer<typeof chatSearchMatchSchema>;
+
+export const searchAgentMatchesRpc = defineRpc({
+  name: "sidebarly.search.agent_matches",
+  input: z.object({
+    hostId: z.string(),
+    agentId: z.string().min(1),
+    query: z.string().min(1),
+  }),
+  output: z.object({
+    totalMatches: z.number(),
+    matches: z.array(chatSearchMatchSchema),
+  }),
+});
+
 export const newTabMenuItemSchema = z.object({
   id: z.string(),
   label: z.string(),

@@ -6,8 +6,10 @@ import type {
   PluginWorkspacePanelProps,
 } from "@getpaseo/plugin/client";
 import { startBrowserSync } from "./client/browser-sync";
+import { installSidebarlyChatSearchNav } from "./client/chat-search-nav";
 import { startCrossDeviceSync } from "./client/cross-device-sync";
 import { registerSidebarlyHostClient } from "./client/host-rpc";
+import { searchAgentMatchesRpc } from "./shared/rpc";
 import {
   REMOTE_BROWSER_PANEL_ID,
   RemoteBrowserPanel,
@@ -29,6 +31,10 @@ export default function contribute(client: PluginClientContext) {
   const stopWorkspaceLauncher = installWorkspaceLauncher(client);
   const stopCrossDeviceSync = startCrossDeviceSync(client);
   const stopBrowserSync = startBrowserSync(client);
+  const stopChatSearchNav = installSidebarlyChatSearchNav({
+    ownSearchMatches: (input) => client.rpc(searchAgentMatchesRpc, input),
+    getOwnHostId: () => null,
+  });
 
   function BoundSidebarView(props: PluginSidebarViewProps) {
     return (
@@ -56,6 +62,7 @@ export default function contribute(client: PluginClientContext) {
 
   const cleanups = [
     stopHostRegistry,
+    stopChatSearchNav,
     stopBrowserSync,
     stopCrossDeviceSync,
     stopWorkspaceLauncher,
