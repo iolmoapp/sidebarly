@@ -2794,6 +2794,56 @@ interface PatchState {
   active: boolean;
   nextId: number;
   handlers: Array<{ id: number; fn: PatchHandler }>;
+  legacySentinels?: Map<symbol, { sentinel: PatchState; id: number }>;
+  __sidebarlyInertSentinel?: boolean;
+}
+
+const INERT_CHAT_SEARCH_HANDLER: PatchHandler = (orig, _origJsx, type, props, key) =>
+  orig(type, props, key);
+
+function claimLegacyChatSearchPatches(
+  rt: MutableJsxRuntime,
+  sentinels: Map<symbol, { sentinel: PatchState; id: number }>,
+): void {
+  for (const prevKey of PREV_PATCH_KEYS) {
+    const prev = rt[prevKey] as PatchState | undefined;
+    if (prev?.__sidebarlyInertSentinel && Array.isArray(prev.handlers)) {
+      if (!sentinels.has(prevKey)) {
+        const id = prev.nextId++;
+        prev.handlers.push({ id, fn: INERT_CHAT_SEARCH_HANDLER });
+        sentinels.set(prevKey, { sentinel: prev, id });
+      }
+      continue;
+    }
+    if (prev && Array.isArray(prev.handlers)) {
+      prev.active = false;
+      prev.handlers = [];
+    }
+    // Occupy the legacy v2 slot with an inert sentinel so older hosts connecting AFTER v3
+    // append into this unused list instead of stacking a duplicate jsx-runtime wrapper,
+    // and never empty the list (calling clearChatSearch) when disconnecting while v3 is active.
+    const sentinel: PatchState = {
+      active: false,
+      nextId: 2,
+      handlers: [{ id: 1, fn: INERT_CHAT_SEARCH_HANDLER }],
+      __sidebarlyInertSentinel: true,
+    };
+    rt[prevKey] = sentinel;
+    sentinels.set(prevKey, { sentinel, id: 1 });
+  }
+}
+
+function releaseLegacyChatSearchPatches(
+  rt: MutableJsxRuntime,
+  sentinels: Map<symbol, { sentinel: PatchState; id: number }>,
+): void {
+  for (const [prevKey, entry] of sentinels) {
+    entry.sentinel.handlers = entry.sentinel.handlers.filter((h) => h.id !== entry.id);
+    if (entry.sentinel.handlers.length === 0 && rt[prevKey] === entry.sentinel) {
+      delete rt[prevKey];
+    }
+  }
+  sentinels.clear();
 }
 
 function isChatFindProps(type: unknown, props: Record<string, unknown>): boolean {
@@ -2973,26 +3023,31 @@ export function installSidebarlyChatSearchNav(options: {
     const id = existing.nextId++;
     existing.handlers.push({ id, fn: handler });
     existing.active = true;
+    if (!existing.legacySentinels) {
+      existing.legacySentinels = new Map();
+    }
+    claimLegacyChatSearchPatches(rt, existing.legacySentinels);
+    let cleaned = false;
     return () => {
+      if (cleaned) return;
+      cleaned = true;
       removeWebEdgeFadePatch();
       existing.handlers = existing.handlers.filter((h) => h.id !== id);
       existing.active = existing.handlers.length > 0;
-      if (!existing.active) clearChatSearch();
+      if (!existing.active) {
+        if (existing.legacySentinels) {
+          releaseLegacyChatSearchPatches(rt, existing.legacySentinels);
+        }
+        clearChatSearch();
+      }
     };
-  }
-
-  // Deactivate older chatSearchNavPatch wrappers without rewinding jsx-runtime so sibling plugins stay intact.
-  for (const prevKey of PREV_PATCH_KEYS) {
-    const prev = rt[prevKey] as PatchState | undefined;
-    if (prev && Array.isArray(prev.handlers)) {
-      prev.active = false;
-    }
   }
 
   const state: PatchState = {
     active: true,
     nextId: 2,
     handlers: [{ id: 1, fn: handler }],
+    legacySentinels: new Map(),
   };
   const origJsx = rt.jsx;
   const origJsxs = rt.jsxs;
@@ -3015,14 +3070,23 @@ export function installSidebarlyChatSearchNav(options: {
     rt.jsx = wrapCall(origJsx);
     rt.jsxs = wrapCall(origJsxs);
     rt[PATCH_KEY] = state;
+    claimLegacyChatSearchPatches(rt, state.legacySentinels!);
   } catch {
     // Non-writable jsx-runtime fallback.
   }
 
+  let cleaned = false;
   return () => {
+    if (cleaned) return;
+    cleaned = true;
     removeWebEdgeFadePatch();
     state.handlers = state.handlers.filter((h) => h.id !== 1);
     state.active = state.handlers.length > 0;
-    if (!state.active) clearChatSearch();
+    if (!state.active) {
+      if (state.legacySentinels) {
+        releaseLegacyChatSearchPatches(rt, state.legacySentinels);
+      }
+      clearChatSearch();
+    }
   };
 }

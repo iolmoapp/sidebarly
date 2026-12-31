@@ -181,16 +181,43 @@ interface LauncherHubState {
   pendingTimer: ReturnType<typeof setTimeout> | null;
 }
 
-interface PatchedRuntimeState {
+type WorkspaceLauncherPatchHandler = (
+  orig: JsxFn,
+  origJsx: JsxFn,
+  origJsxs: JsxFn,
+  type: unknown,
+  props: Record<string, unknown>,
+  key?: unknown,
+) => unknown;
+
+interface LegacyPatchedRuntimeState {
   readonly origJsx: JsxFn;
   readonly origJsxs: JsxFn;
   wrappedJsx: JsxFn;
   wrappedJsxs: JsxFn;
   refCount: number;
+  __sidebarlyInertSentinel?: boolean;
 }
 
-const PATCH_STATE_KEY = Symbol.for("sidebarly.workspaceLauncherPatch.v4");
-const PREV_PATCH_STATE_KEYS = [Symbol.for("sidebarly.workspaceLauncherPatch.v3")] as const;
+interface PatchedRuntimeState {
+  readonly origJsx: JsxFn;
+  readonly origJsxs: JsxFn;
+  wrappedJsx: JsxFn;
+  wrappedJsxs: JsxFn;
+  active: boolean;
+  nextId: number;
+  handlers: Array<{ id: number; fn: WorkspaceLauncherPatchHandler }>;
+  legacySentinels: Map<symbol, LegacyPatchedRuntimeState>;
+}
+
+const PATCH_STATE_KEY = Symbol.for("sidebarly.workspaceLauncherPatch.v5");
+const PREV_PATCH_STATE_KEYS = [
+  Symbol.for("sidebarly.workspaceLauncherPatch.v1"),
+  Symbol.for("sidebarly.workspaceLauncherPatch.v2"),
+  Symbol.for("sidebarly.workspaceLauncherPatch.v3"),
+  Symbol.for("sidebarly.workspaceLauncherPatch.v4"),
+] as const;
+const INERT_JSX_SENTINEL: JsxFn = () => null;
 const HUB_STATE_KEY = Symbol.for("sidebarly.workspaceLauncherHub.v5");
 const DEFAULT_THEME_COLORS: SidebarThemeColors = {
   foreground: "#e4e4e7",
@@ -1370,25 +1397,48 @@ function isCloseButtonElementProps(props: Record<string, unknown>): boolean {
   );
 }
 
-function TerminalTabCloseButtonWrapper(rawProps: Record<string, unknown>) {
-  const {
-    __sidebarlyOrigType: origType,
-    __sidebarlyOrigJsx: origJsx,
-    __sidebarlyHub: hub,
-    onPress: origOnPress,
-    ...rest
-  } = rawProps as {
-    __sidebarlyOrigType: unknown;
-    __sidebarlyOrigJsx: JsxFn;
-    __sidebarlyHub: LauncherHubState;
-    onPress?: (ev?: unknown) => void;
-    [key: string]: unknown;
-  };
+function isLegacyTerminalCloseWrapperElement(
+  type: unknown,
+  props: Record<string, unknown>,
+): boolean {
+  if (type === TerminalTabCloseButtonWrapper) return true;
+  if ("__sidebarlyOrigType" in props || "__sidebarlyOrigJsx" in props) return true;
+  return typeof type === "function" && type.name === "TerminalTabCloseButtonWrapper";
+}
+
+function TerminalTabCloseButtonWrapper({
+  origType,
+  origProps,
+  origFn,
+  hub,
+  ...clonedProps
+}: {
+  readonly origType: unknown;
+  readonly origProps: Record<string, unknown>;
+  readonly origFn?: JsxFn;
+  readonly hub: LauncherHubState;
+  readonly [key: string]: unknown;
+}) {
   const termTarget = useContext(TerminalTabCloseCtx);
+  const mergedProps: Record<string, unknown> = {
+    ...(origProps && typeof origProps === "object" ? origProps : null),
+    ...clonedProps,
+  };
+  if ("key" in mergedProps) {
+    delete mergedProps.key;
+  }
+  const origOnPress =
+    typeof mergedProps.onPress === "function"
+      ? (mergedProps.onPress as (ev?: unknown) => void)
+      : undefined;
 
   const handlePress = (ev?: unknown) => {
-    if (termTarget && tryKillTerminalTabImmediately(hub, termTarget)) {
-      if (ev && typeof ev === "object" && typeof (ev as { stopPropagation?: unknown }).stopPropagation === "function") {
+    if (termTarget && hub && tryKillTerminalTabImmediately(hub, termTarget)) {
+      if (
+        ev &&
+        typeof ev === "object" &&
+        typeof (ev as { stopPropagation?: unknown }).stopPropagation === "function"
+      ) {
         (ev as { stopPropagation: () => void }).stopPropagation();
       }
       return;
@@ -1396,7 +1446,11 @@ function TerminalTabCloseButtonWrapper(rawProps: Record<string, unknown>) {
     origOnPress?.(ev);
   };
 
-  return origJsx(origType, { ...rest, onPress: termTarget ? handlePress : origOnPress }) as ReactElement;
+  const nextProps = { ...mergedProps, onPress: termTarget ? handlePress : origOnPress };
+  if (typeof origFn === "function") {
+    return origFn(origType, nextProps) as ReactElement;
+  }
+  return createElement(origType as ComponentType<Record<string, unknown>>, nextProps);
 }
 
 const TERMINAL_CLOSE_CONFIRM_PHRASE = "Any running process in this terminal will be stopped immediately";
@@ -1571,7 +1625,7 @@ function enhanceDesktopTerminalTabClose(
   // so descendant close (×) buttons bypass Paseo's confirmation alert even if invoked via internal hooks.
   if (
     type !== TerminalTabCloseCtx.Provider &&
-    type !== TerminalTabCloseButtonWrapper &&
+    !isLegacyTerminalCloseWrapperElement(type, props) &&
     (typeof type === "function" || (typeof type === "object" && type !== null))
   ) {
     const termTarget = extractTerminalTargetFromTabProps(hub, props);
@@ -1597,7 +1651,7 @@ function enhanceDesktopTerminalTabClose(
   }
 
   // 3. Close button Pressable rendered inside a terminal tab context (or matching terminal close testID).
-  if (type !== TerminalTabCloseButtonWrapper && isCloseButtonElementProps(props)) {
+  if (!isLegacyTerminalCloseWrapperElement(type, props) && isCloseButtonElementProps(props)) {
     const testID = typeof props.testID === "string" ? props.testID : "";
     const terminalCloseMatch = /^workspace-terminal-close-(.+)$/.exec(testID);
     const tabCloseMatch = /^(?:workspace-)?tab-close-(.+)$/.exec(testID);
@@ -1634,13 +1688,15 @@ function enhanceDesktopTerminalTabClose(
         key,
       );
     }
+    // Nest original props under `origProps` so sibling or cross-version jsx-runtime patches never
+    // re-match `isCloseButtonElementProps` or clobber wrapper metadata across multi-host bundles.
     return origJsx(
       TerminalTabCloseButtonWrapper,
       {
-        ...props,
-        __sidebarlyOrigType: type,
-        __sidebarlyOrigJsx: origJsx,
-        __sidebarlyHub: hub,
+        origType: type,
+        origProps: props,
+        origFn: orig,
+        hub,
       },
       key !== undefined ? key : props.key,
     );
@@ -3062,6 +3118,51 @@ function enhanceMobileNativeTabElement(
   return null;
 }
 
+function claimLegacyWorkspaceLauncherPatches(
+  runtime: MutableJsxRuntime,
+  sentinels: Map<symbol, LegacyPatchedRuntimeState>,
+): void {
+  for (const prevKey of PREV_PATCH_STATE_KEYS) {
+    const current = runtime[prevKey] as LegacyPatchedRuntimeState | undefined;
+    if (current?.__sidebarlyInertSentinel) {
+      if (!sentinels.has(prevKey)) {
+        current.refCount += 1;
+        sentinels.set(prevKey, current);
+      }
+      continue;
+    }
+    // Deactivate any already-installed legacy wrapper without rewinding jsx-runtime so sibling plugins stay intact.
+    if (current && typeof current.refCount === "number") {
+      current.refCount = 0;
+    }
+    // Occupy the legacy slot with an inert sentinel so older remote hosts connecting AFTER us
+    // skip installing a duplicate wrapper on top of v5, and never unwind shared state on unmount.
+    const sentinel: LegacyPatchedRuntimeState = {
+      origJsx: INERT_JSX_SENTINEL,
+      origJsxs: INERT_JSX_SENTINEL,
+      wrappedJsx: INERT_JSX_SENTINEL,
+      wrappedJsxs: INERT_JSX_SENTINEL,
+      refCount: 1,
+      __sidebarlyInertSentinel: true,
+    };
+    runtime[prevKey] = sentinel;
+    sentinels.set(prevKey, sentinel);
+  }
+}
+
+function releaseLegacyWorkspaceLauncherPatches(
+  runtime: MutableJsxRuntime,
+  sentinels: Map<symbol, LegacyPatchedRuntimeState>,
+): void {
+  for (const [prevKey, sentinel] of sentinels) {
+    sentinel.refCount = Math.max(0, sentinel.refCount - 1);
+    if (sentinel.refCount === 0 && runtime[prevKey] === sentinel) {
+      delete runtime[prevKey];
+    }
+  }
+  sentinels.clear();
+}
+
 /**
  * Passively observes Paseo's native workspace launcher props via react/jsx-runtime so
  * clicking Agent or Browser from Sidebarly's workspace + menu works on iOS, Android, Desktop, and Web.
@@ -3107,87 +3208,113 @@ export function installWorkspaceLauncher(client?: PluginClientContext): () => vo
     return stopBase;
   }
 
-  let state = runtime[PATCH_STATE_KEY] as PatchedRuntimeState | undefined;
-
-  if (!state) {
-    const origJsx = runtime.jsx;
-    const origJsxs = runtime.jsxs;
-
-    // Deactivate older Sidebarly launcher wrappers without rewinding jsx-runtime so sibling plugins stay intact.
-    for (const prevKey of PREV_PATCH_STATE_KEYS) {
-      const prev = runtime[prevKey] as PatchedRuntimeState | undefined;
-      if (prev && typeof prev.refCount === "number") {
-        prev.refCount = 0;
-      }
-    }
-
-    const nextState: PatchedRuntimeState = {
+  const handler: WorkspaceLauncherPatchHandler = (orig, origJsx, origJsxs, type, props, key) => {
+    observePaseoWorkspaceProps(hub, props);
+    const compactUsage = enhanceCompactSidebarUsage(
+      hub,
+      orig,
       origJsx,
       origJsxs,
-      wrappedJsx: origJsx,
-      wrappedJsxs: origJsxs,
-      refCount: 0,
-    };
+      type,
+      props,
+      key,
+    );
+    if (compactUsage !== null) return compactUsage;
+    const browserCopyMenu = enhanceBrowserTabCopyIdMenu(hub, orig, origJsx, type, props, key);
+    if (browserCopyMenu !== null) return browserCopyMenu;
+    const termClose = enhanceDesktopTerminalTabClose(hub, orig, origJsx, type, props, key);
+    if (termClose !== null) return termClose;
+    const enhanced = enhanceMobileNativeTabElement(orig, type, props, key);
+    if (enhanced !== null) return enhanced;
+    return orig(type, props, key);
+  };
 
-    const wrapCall = (orig: JsxFn): JsxFn =>
-      function sidebarlyLauncherJsx(
-        type: unknown,
-        props: Record<string, unknown>,
-        key?: unknown,
-      ): unknown {
-        if (nextState.refCount > 0 && props && typeof props === "object") {
-          observePaseoWorkspaceProps(hub, props);
-          const compactUsage = enhanceCompactSidebarUsage(
-            hub,
-            orig,
-            origJsx,
-            origJsxs,
-            type,
-            props,
-            key,
-          );
-          if (compactUsage !== null) return compactUsage;
-          const browserCopyMenu = enhanceBrowserTabCopyIdMenu(hub, orig, origJsx, type, props, key);
-          if (browserCopyMenu !== null) return browserCopyMenu;
-          const termClose = enhanceDesktopTerminalTabClose(hub, orig, origJsx, type, props, key);
-          if (termClose !== null) return termClose;
-          const enhanced = enhanceMobileNativeTabElement(orig, type, props, key);
-          if (enhanced !== null) return enhanced;
-        }
-        return orig(type, props, key);
-      };
-
-    nextState.wrappedJsx = wrapCall(origJsx);
-    nextState.wrappedJsxs = wrapCall(origJsxs);
-
-    try {
-      runtime.jsx = nextState.wrappedJsx;
-      runtime.jsxs = nextState.wrappedJsxs;
-      runtime[PATCH_STATE_KEY] = nextState;
-      state = nextState;
-    } catch {
-      runtime.jsx = origJsx;
-      runtime.jsxs = origJsxs;
+  const existing = runtime[PATCH_STATE_KEY] as PatchedRuntimeState | undefined;
+  if (existing && Array.isArray(existing.handlers)) {
+    const id = existing.nextId++;
+    existing.handlers.push({ id, fn: handler });
+    existing.active = true;
+    claimLegacyWorkspaceLauncherPatches(runtime, existing.legacySentinels);
+    let cleaned = false;
+    return () => {
+      if (cleaned) return;
+      cleaned = true;
       stopBase();
-      return () => {};
-    }
+      clearPendingWorkspaceNewTabLaunch();
+      existing.handlers = existing.handlers.filter((h) => h.id !== id);
+      existing.active = existing.handlers.length > 0;
+      if (!existing.active && runtime[PATCH_STATE_KEY] === existing) {
+        setMobileNativeReorderExecutor(null);
+        releaseLegacyWorkspaceLauncherPatches(runtime, existing.legacySentinels);
+        // Only unwrap if no newer plugin patched on top; otherwise stay a dormant pass-through slot.
+        if (runtime.jsx === existing.wrappedJsx && runtime.jsxs === existing.wrappedJsxs) {
+          runtime.jsx = existing.origJsx;
+          runtime.jsxs = existing.origJsxs;
+          delete runtime[PATCH_STATE_KEY];
+        }
+      }
+    };
   }
 
-  state.refCount += 1;
+  const origJsx = runtime.jsx;
+  const origJsxs = runtime.jsxs;
+
+  const state: PatchedRuntimeState = {
+    origJsx,
+    origJsxs,
+    wrappedJsx: origJsx,
+    wrappedJsxs: origJsxs,
+    active: true,
+    nextId: 2,
+    handlers: [{ id: 1, fn: handler }],
+    legacySentinels: new Map(),
+  };
+
+  const wrapCall = (orig: JsxFn): JsxFn =>
+    function sidebarlyLauncherJsx(
+      type: unknown,
+      props: Record<string, unknown>,
+      key?: unknown,
+    ): unknown {
+      if (state.active && state.handlers.length > 0 && props && typeof props === "object") {
+        const activeHandler = state.handlers[state.handlers.length - 1]!.fn;
+        return activeHandler(orig, origJsx, origJsxs, type, props, key);
+      }
+      return orig(type, props, key);
+    };
+
+  state.wrappedJsx = wrapCall(origJsx);
+  state.wrappedJsxs = wrapCall(origJsxs);
+
+  try {
+    runtime.jsx = state.wrappedJsx;
+    runtime.jsxs = state.wrappedJsxs;
+    runtime[PATCH_STATE_KEY] = state;
+    claimLegacyWorkspaceLauncherPatches(runtime, state.legacySentinels);
+  } catch {
+    runtime.jsx = origJsx;
+    runtime.jsxs = origJsxs;
+    stopBase();
+    return () => {};
+  }
+
+  let cleaned = false;
   return () => {
+    if (cleaned) return;
+    cleaned = true;
     stopBase();
     clearPendingWorkspaceNewTabLaunch();
-    state!.refCount = Math.max(0, state!.refCount - 1);
-    if (state!.refCount === 0 && runtime[PATCH_STATE_KEY] === state) {
+    state.handlers = state.handlers.filter((h) => h.id !== 1);
+    state.active = state.handlers.length > 0;
+    if (!state.active && runtime[PATCH_STATE_KEY] === state) {
       setMobileNativeReorderExecutor(null);
-      // Only unwrap if no newer plugin patched on top; otherwise stay a zero-cost pass-through.
-      if (runtime.jsx === state!.wrappedJsx) {
-        runtime.jsx = state!.origJsx;
+      releaseLegacyWorkspaceLauncherPatches(runtime, state.legacySentinels);
+      // Only unwrap if no newer plugin patched on top; otherwise stay a dormant pass-through slot.
+      if (runtime.jsx === state.wrappedJsx && runtime.jsxs === state.wrappedJsxs) {
+        runtime.jsx = state.origJsx;
+        runtime.jsxs = state.origJsxs;
+        delete runtime[PATCH_STATE_KEY];
       }
-      if (runtime.jsxs === state!.wrappedJsxs) {
-        runtime.jsxs = state!.origJsxs;
-      }
-      delete runtime[PATCH_STATE_KEY];
     }
   };
 }
