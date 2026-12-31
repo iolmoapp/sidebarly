@@ -92,6 +92,7 @@ import {
   type WorkspaceTerminalMap,
 } from "./terminal-store";
 import { buildGeometry, buildPalette } from "./theme";
+import { useSidebarHostBadges } from "./host-appearance";
 import {
   ArchivedProjectHeaderRow,
   ArchivedSessionRow,
@@ -747,6 +748,12 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
     return map;
   }, [hosts]);
   hostLabelByIdRef.current = hostLabelById;
+  const themeAppearance = (theme as { appearance?: string }).appearance;
+  const hostBadgeById = useSidebarHostBadges({
+    hosts,
+    ownHostId: ownHostIdRef.current,
+    appearanceMode: themeAppearance === "light" ? "light" : "dark",
+  });
   const multiHost = onlineHostIds.length > 1;
 
   // Archived data query + live daemon subscription for archived changes and lastUserMessageAt updates.
@@ -5091,8 +5098,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
         {visibleProjects.map((proj) => {
           const isCollapsed = !isFiltering && collapsedProjectsSet.has(proj.key);
           const projHostId = proj.ref?.hostId ?? proj.workspaces[0]?.hostId ?? null;
-          const hostLabel =
-            multiHost && projHostId ? (hostLabelById.get(projHostId) ?? null) : null;
+          const hostBadge = projHostId ? (hostBadgeById.get(projHostId) ?? null) : null;
           const urgency = projectUrgencyMap.get(proj.key) ?? "none";
           const isProjPinned = Boolean(settings.manualProjectPins[proj.key]);
           const canDragProjects =
@@ -5171,7 +5177,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
               {proj.ref ? (
                 <ProjectHeaderRow
                   projectRef={proj.ref}
-                  hostLabel={hostLabel}
+                  hostBadge={hostBadge}
                   collapsed={isCollapsed}
                   collapsedUrgency={urgency}
                   workspaceCount={proj.workspaces.length}
@@ -5204,7 +5210,7 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
                 <SectionHeaderRow
                   title="Other"
                   icon="Folder"
-                  hostLabel={hostLabel}
+                  hostBadge={hostBadge}
                   collapsed={isCollapsed}
                   collapsedUrgency={urgency}
                   count={proj.workspaces.length}
@@ -5304,13 +5310,12 @@ export function SidebarlyView(view: PluginSidebarViewProps) {
                 {archivedProjects.map((proj) => {
                   const projCollapsed =
                     !isSearching && collapsedArchivedProjectsSet.has(proj.groupKey);
-                  const archHostLabel =
-                    multiHost && proj.hostId ? (hostLabelById.get(proj.hostId) ?? null) : null;
+                  const archHostBadge = proj.hostId ? (hostBadgeById.get(proj.hostId) ?? null) : null;
                   return (
                     <View key={`arch-proj:${proj.groupKey}`} style={{ gap: g.rowGap }}>
                       <ArchivedProjectHeaderRow
                         title={proj.projectName}
-                        hostLabel={archHostLabel}
+                        hostBadge={archHostBadge}
                         collapsed={projCollapsed}
                         workspaceCount={proj.workspaces.length}
                         compact={layout.compact}

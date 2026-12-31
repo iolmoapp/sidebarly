@@ -13,7 +13,7 @@ import {
   type ComponentType,
   type ReactElement,
 } from "react";
-import { Alert, Platform } from "react-native";
+import { Alert, Platform, Pressable } from "react-native";
 import * as jsxRuntimeNs from "react/jsx-runtime";
 import {
   MobileNativeTabRowWrapper,
@@ -189,7 +189,8 @@ interface PatchedRuntimeState {
   refCount: number;
 }
 
-const PATCH_STATE_KEY = Symbol.for("sidebarly.workspaceLauncherPatch.v3");
+const PATCH_STATE_KEY = Symbol.for("sidebarly.workspaceLauncherPatch.v4");
+const PREV_PATCH_STATE_KEYS = [Symbol.for("sidebarly.workspaceLauncherPatch.v3")] as const;
 const HUB_STATE_KEY = Symbol.for("sidebarly.workspaceLauncherHub.v5");
 const DEFAULT_THEME_COLORS: SidebarThemeColors = {
   foreground: "#e4e4e7",
@@ -1769,7 +1770,32 @@ function SidebarlyMobileUsageButton({
   const openUsage = useResolvedOpenUsage();
   const fgColor = useSidebarForegroundColor();
   const ResolvedButton = useResolvedMobileToolbarButton(ToolbarButton);
-  if (!openUsage || !ResolvedButton) return null;
+  if (!openUsage) return null;
+  const iconEl = createElement(Icon, {
+    icon: "CircleGauge",
+    size: glyphSize,
+    color: fgColor,
+  });
+  if (!ResolvedButton) {
+    return createElement(
+      Pressable,
+      {
+        accessibilityRole: "button",
+        accessibilityLabel: label,
+        onPress: openUsage,
+        testID: "sidebar-usage-icon",
+        style: ({ pressed }: { pressed: boolean }) => ({
+          width: 40,
+          height: 40,
+          borderRadius: 20,
+          alignItems: "center" as const,
+          justifyContent: "center" as const,
+          opacity: pressed ? 0.6 : 1,
+        }),
+      },
+      iconEl,
+    );
+  }
   return createElement(
     ResolvedButton,
     {
@@ -1779,11 +1805,7 @@ function SidebarlyMobileUsageButton({
       onPress: openUsage,
       testID: "sidebar-usage-icon",
     },
-    createElement(Icon, {
-      icon: "CircleGauge",
-      size: glyphSize,
-      color: fgColor,
-    }),
+    iconEl,
   );
 }
 
@@ -1891,6 +1913,8 @@ function enhanceCompactSidebarUsage(
   }
 
   // Capture localized Usage label + openUsage callback if UsageItemButton ever renders.
+  // On touch devices, suppress rendering UsageItemButton directly too so a pre-plugin React
+  // Compiler cache in PhoneListTopView never leaves the bulky Usage row at the top of the sidebar.
   if (
     typeof props.label === "string" &&
     props.label.length > 0 &&
@@ -1901,6 +1925,9 @@ function enhanceCompactSidebarUsage(
   ) {
     hub.usageLabel = props.label;
     setLastOpenUsage(hub, props.onPress as () => void);
+    if (isTouchDevice()) {
+      return null;
+    }
   }
 
   // 1. Capture Paseo's UsageSidebarRoot openUsage action context for both Desktop & Mobile.
@@ -3085,6 +3112,14 @@ export function installWorkspaceLauncher(client?: PluginClientContext): () => vo
   if (!state) {
     const origJsx = runtime.jsx;
     const origJsxs = runtime.jsxs;
+
+    // Deactivate older Sidebarly launcher wrappers without rewinding jsx-runtime so sibling plugins stay intact.
+    for (const prevKey of PREV_PATCH_STATE_KEYS) {
+      const prev = runtime[prevKey] as PatchedRuntimeState | undefined;
+      if (prev && typeof prev.refCount === "number") {
+        prev.refCount = 0;
+      }
+    }
 
     const nextState: PatchedRuntimeState = {
       origJsx,

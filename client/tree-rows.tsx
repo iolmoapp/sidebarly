@@ -12,6 +12,7 @@ import {
 } from "@getpaseo/plugin/client";
 import type { WorkspaceIndicator } from "@getpaseo/plugin";
 import { Icon, ProjectIcon, ProviderIcon } from "@getpaseo/plugin/client/ui";
+import type { SidebarHostBadge } from "./host-appearance";
 import type { SidebarGeometry, SidebarPalette } from "./theme";
 import { webContextMenuProps, webNoDragProps } from "./web";
 
@@ -552,7 +553,8 @@ function WorkspaceHoverButtons({
 interface ProjectHeaderBaseProps {
   title: string;
   leadingIcon: ReactNode;
-  hostLabel: string | null;
+  hostLabel?: string | null;
+  hostBadge?: SidebarHostBadge | null;
   collapsed: boolean;
   collapsedUrgency: RowUrgency;
   workspaceCount: number;
@@ -575,7 +577,8 @@ interface ProjectHeaderBaseProps {
 function ProjectHeaderBase({
   title,
   leadingIcon,
-  hostLabel,
+  hostLabel = null,
+  hostBadge = null,
   collapsed,
   collapsedUrgency,
   workspaceCount,
@@ -647,19 +650,39 @@ function ProjectHeaderBase({
         >
           {title}
         </Text>
-        {hostLabel && !showHoverDelete ? (
+        {!showHoverDelete && (hostBadge || hostLabel) ? (
           <View
+            accessibilityLabel={hostBadge?.label ?? hostLabel ?? undefined}
             style={{
-              paddingHorizontal: 5,
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 3,
+              paddingHorizontal: hostBadge && !hostBadge.showLabel ? 4 : 5,
               paddingVertical: 1,
               borderRadius: 4,
-              backgroundColor: p.chipBg,
-              maxWidth: 72,
+              backgroundColor: hostBadge?.tintBg ?? p.chipBg,
+              maxWidth: hostBadge && !hostBadge.showLabel ? undefined : 92,
             }}
           >
-            <Text numberOfLines={1} style={{ color: p.foregroundMuted, fontSize: 10 }}>
-              {hostLabel}
-            </Text>
+            {hostBadge ? (
+              <Icon
+                name={hostBadge.icon}
+                size={11}
+                color={hostBadge.color ?? p.foregroundMuted}
+              />
+            ) : null}
+            {!hostBadge || hostBadge.showLabel ? (
+              <Text
+                numberOfLines={1}
+                style={{
+                  color: hostBadge?.color ?? p.foregroundMuted,
+                  fontSize: 10,
+                  flexShrink: 1,
+                }}
+              >
+                {hostBadge?.label ?? hostLabel}
+              </Text>
+            ) : null}
           </View>
         ) : null}
         {collapsed && workspaceCount > 0 ? (
@@ -715,7 +738,8 @@ function ProjectHeaderBase({
 
 export const ProjectHeaderRow = memo(function ProjectHeaderRow({
   projectRef,
-  hostLabel,
+  hostLabel = null,
+  hostBadge = null,
   collapsed,
   collapsedUrgency,
   workspaceCount,
@@ -734,7 +758,8 @@ export const ProjectHeaderRow = memo(function ProjectHeaderRow({
   onContextMenu,
 }: {
   projectRef: ProjectRef;
-  hostLabel: string | null;
+  hostLabel?: string | null;
+  hostBadge?: SidebarHostBadge | null;
   collapsed: boolean;
   collapsedUrgency: RowUrgency;
   workspaceCount: number;
@@ -764,6 +789,7 @@ export const ProjectHeaderRow = memo(function ProjectHeaderRow({
         </View>
       }
       hostLabel={hostLabel}
+      hostBadge={hostBadge}
       collapsed={collapsed}
       collapsedUrgency={collapsedUrgency}
       workspaceCount={workspaceCount}
@@ -790,6 +816,7 @@ export const SectionHeaderRow = memo(function SectionHeaderRow({
   title,
   icon,
   hostLabel = null,
+  hostBadge = null,
   collapsed,
   collapsedUrgency,
   count,
@@ -809,6 +836,7 @@ export const SectionHeaderRow = memo(function SectionHeaderRow({
   title: string;
   icon: string;
   hostLabel?: string | null;
+  hostBadge?: SidebarHostBadge | null;
   collapsed: boolean;
   collapsedUrgency: RowUrgency;
   count: number;
@@ -834,6 +862,7 @@ export const SectionHeaderRow = memo(function SectionHeaderRow({
         </View>
       }
       hostLabel={hostLabel}
+      hostBadge={hostBadge}
       collapsed={collapsed}
       collapsedUrgency={collapsedUrgency}
       workspaceCount={count}
@@ -856,6 +885,7 @@ export const SectionHeaderRow = memo(function SectionHeaderRow({
 export const ArchivedProjectHeaderRow = memo(function ArchivedProjectHeaderRow({
   title,
   hostLabel = null,
+  hostBadge = null,
   collapsed,
   workspaceCount,
   compact = false,
@@ -867,6 +897,7 @@ export const ArchivedProjectHeaderRow = memo(function ArchivedProjectHeaderRow({
 }: {
   title: string;
   hostLabel?: string | null;
+  hostBadge?: SidebarHostBadge | null;
   collapsed: boolean;
   workspaceCount: number;
   compact?: boolean;
@@ -881,6 +912,7 @@ export const ArchivedProjectHeaderRow = memo(function ArchivedProjectHeaderRow({
       title={title}
       leadingIcon={null}
       hostLabel={hostLabel}
+      hostBadge={hostBadge}
       collapsed={collapsed}
       collapsedUrgency="none"
       workspaceCount={workspaceCount}

@@ -67,7 +67,10 @@ interface WebBodyStyle {
 }
 
 interface WebMutationObserver {
-  observe(target: unknown, options?: { childList?: boolean; subtree?: boolean }): void;
+  observe(
+    target: unknown,
+    options?: { childList?: boolean; subtree?: boolean; characterData?: boolean },
+  ): void;
   disconnect(): void;
 }
 
@@ -1172,6 +1175,34 @@ export async function executeDesktopBrowserAutomation(
 }
 
 // ---------------------------------------------------------------------------
+// Host appearance localStorage helpers (Web / Electron only)
+// ---------------------------------------------------------------------------
+
+export function readWebLocalStorageItem(key: string): string | null {
+  if (Platform.OS !== "web" || typeof globalThis === "undefined") return null;
+  try {
+    const ls = (globalThis as { localStorage?: { getItem?: (k: string) => string | null } }).localStorage;
+    return typeof ls?.getItem === "function" ? ls.getItem(key) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function subscribeWebHostAppearanceRefresh(key: string, onRefresh: () => void): () => void {
+  if (Platform.OS !== "web" || typeof window === "undefined") return () => {};
+  const onStorage = (ev: { key?: string | null }) => {
+    if (!ev?.key || ev.key === key) onRefresh();
+  };
+  const onFocus = () => onRefresh();
+  window.addEventListener?.("storage", onStorage as (ev: unknown) => void);
+  window.addEventListener?.("focus", onFocus);
+  return () => {
+    window.removeEventListener?.("storage", onStorage as (ev: unknown) => void);
+    window.removeEventListener?.("focus", onFocus);
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Chat search jump-to-match & highlight helpers (Web / Electron only)
 // ---------------------------------------------------------------------------
 
@@ -1199,31 +1230,74 @@ interface WebSearchHighlightRegistry {
 }
 
 interface WebSearchGlobals {
-  CSS?: { highlights?: WebSearchHighlightRegistry };
+  CSS?: { highlights?: WebSearchHighlightRegistry; escape?: (s: string) => string };
   Highlight?: new (...ranges: WebSearchRange[]) => unknown;
 }
 
-const SEARCH_HIGHLIGHT_NAME = "sidebarly-chat-search";
+const SEARCH_ALL_HIGHLIGHT_NAME = "sidebarly-chat-search-all";
+const SEARCH_ACTIVE_HIGHLIGHT_NAME = "sidebarly-chat-search";
 const SEARCH_HIGHLIGHT_STYLE_ID = "sidebarly-chat-search-highlight-style";
+const SEARCH_IGNORED_ANCESTOR_SELECTOR =
+  '[data-testid="sidebarly-chat-search-widget"], [data-paseo-markdown-ignore="true"], [aria-hidden="true"], .katex-mathml, annotation, annotation-xml, button, [role="button"], svg, script, style';
+
+interface ActiveWebHighlightSpec {
+  scroller: WebElement;
+  query: string;
+  matchedText: string;
+  messageId: string | null;
+  occurrenceInMessage: number;
+}
+
+let activeHighlightSpec: ActiveWebHighlightSpec | null = null;
+let highlightObserver: WebMutationObserver | null = null;
+let highlightScrollTarget: WebElement | null = null;
+let highlightScrollListener: (() => void) | null = null;
+let highlightRafId: number | null = null;
 
 function ensureSearchHighlightStyle(): void {
   const doc = document as unknown as WebSearchDocument | undefined;
   if (!doc || typeof doc.getElementById !== "function" || typeof doc.createElement !== "function") {
     return;
   }
-  if (doc.getElementById(SEARCH_HIGHLIGHT_STYLE_ID)) return;
+  const css = [
+    `::highlight(${SEARCH_ALL_HIGHLIGHT_NAME}) { background-color: rgba(250, 204, 21, 0.30); color: inherit; }`,
+    `::highlight(${SEARCH_ACTIVE_HIGHLIGHT_NAME}) { background-color: rgba(251, 146, 60, 0.72); color: #111827; }`,
+  ].join("\n");
+  const existing = doc.getElementById(SEARCH_HIGHLIGHT_STYLE_ID) as
+    | (WebElement & { textContent?: string | null })
+    | null;
+  if (existing) {
+    if (existing.textContent !== css) existing.textContent = css;
+    return;
+  }
   const style = doc.createElement("style");
   style.id = SEARCH_HIGHLIGHT_STYLE_ID;
-  style.textContent =
-    "::highlight(sidebarly-chat-search) { background-color: rgba(250, 204, 21, 0.45); color: inherit; }";
+  style.textContent = css;
   doc.head?.appendChild?.(style);
 }
 
+function stopPersistentHighlightObserver(): void {
+  if (highlightRafId !== null && typeof window !== "undefined") {
+    window.cancelAnimationFrame?.(highlightRafId);
+    highlightRafId = null;
+  }
+  highlightObserver?.disconnect();
+  highlightObserver = null;
+  if (highlightScrollTarget && highlightScrollListener) {
+    highlightScrollTarget.removeEventListener?.("scroll", highlightScrollListener);
+  }
+  highlightScrollTarget = null;
+  highlightScrollListener = null;
+}
+
 export function clearWebSearchHighlight(): void {
+  activeHighlightSpec = null;
   if (Platform.OS !== "web") return;
+  stopPersistentHighlightObserver();
   try {
     const g = globalThis as unknown as WebSearchGlobals;
-    g.CSS?.highlights?.delete?.(SEARCH_HIGHLIGHT_NAME);
+    g.CSS?.highlights?.delete?.(SEARCH_ALL_HIGHLIGHT_NAME);
+    g.CSS?.highlights?.delete?.(SEARCH_ACTIVE_HIGHLIGHT_NAME);
   } catch {
     // Ignore unsupported CSS Custom Highlight API.
   }
@@ -1251,20 +1325,53 @@ export function scrollWebChatToTop(scrollEl: unknown): void {
 }
 
 function escapeAttrValue(val: string): string {
+  const esc = (globalThis as unknown as WebSearchGlobals).CSS?.escape;
+  if (typeof esc === "function") return esc(val);
   return val.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
 }
 
-function findTextRangeInElement(
+function escapeRegex(val: string): string {
+  return val.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function buildSearchRegexes(query: string, matchedText?: string): RegExp[] {
+  const regexes: RegExp[] = [];
+  const seen = new Set<string>();
+  const addPattern = (pat: string) => {
+    if (!pat || seen.has(pat)) return;
+    seen.add(pat);
+    try {
+      regexes.push(new RegExp(pat, "giu"));
+    } catch {
+      // Ignore malformed pattern.
+    }
+  };
+
+  for (const raw of [matchedText ?? "", query]) {
+    const tokens = raw.trim().split(/\s+/).filter(Boolean);
+    if (tokens.length > 0) {
+      addPattern(tokens.map(escapeRegex).join("\\s+"));
+    }
+  }
+  const uniqueTerms = [...new Set(query.trim().toLowerCase().split(/\s+/).filter(Boolean))].slice(0, 6);
+  if (uniqueTerms.length > 1) {
+    uniqueTerms.sort((a, b) => b.length - a.length);
+    addPattern(uniqueTerms.map(escapeRegex).join("|"));
+  }
+  return regexes;
+}
+
+function findAllTextRangesInElement(
   root: WebElement,
-  needle: string,
-  occurrenceIndex: number,
-): { range: WebSearchRange; rect: WebRect } | null {
+  query: string,
+  matchedText?: string,
+): Array<{ range: WebSearchRange; rect: WebRect }> {
   const doc = document as unknown as WebSearchDocument | undefined;
   if (!doc || typeof doc.createTreeWalker !== "function" || typeof doc.createRange !== "function") {
-    return null;
+    return [];
   }
-  const lowerNeedle = needle.toLowerCase();
-  if (!lowerNeedle) return null;
+  const regexes = buildSearchRegexes(query, matchedText);
+  if (regexes.length === 0) return [];
 
   const walker = doc.createTreeWalker(root, 4);
   const textNodes: Array<{ node: { nodeValue?: string | null }; start: number; end: number }> = [];
@@ -1272,62 +1379,210 @@ function findTextRangeInElement(
   let current = walker.nextNode();
   while (current) {
     const val = current.nodeValue ?? "";
-    if (val.length > 0) {
+    const parent = current.parentElement;
+    if (val.length > 0 && !(parent && parent.closest?.(SEARCH_IGNORED_ANCESTOR_SELECTOR))) {
       const start = combined.length;
       combined += val;
       textNodes.push({ node: current, start, end: combined.length });
     }
     current = walker.nextNode();
   }
-  if (!combined) return null;
+  if (!combined) return [];
 
-  const lowerCombined = combined.toLowerCase();
-  const positions: number[] = [];
-  let idx = lowerCombined.indexOf(lowerNeedle, 0);
-  while (idx !== -1) {
-    positions.push(idx);
-    idx = lowerCombined.indexOf(lowerNeedle, idx + Math.max(1, lowerNeedle.length));
-    if (positions.length >= 200) break;
-  }
-  if (positions.length === 0) return null;
-
-  const pickedIdx =
-    occurrenceIndex >= 0 && occurrenceIndex < positions.length
-      ? positions[occurrenceIndex]!
-      : positions[positions.length - 1]!;
-  const endOffsetGlobal = pickedIdx + lowerNeedle.length;
-
-  let startNode: { node: { nodeValue?: string | null }; start: number; end: number } | null = null;
-  let endNode: { node: { nodeValue?: string | null }; start: number; end: number } | null = null;
-  for (const tn of textNodes) {
-    if (!startNode && pickedIdx >= tn.start && pickedIdx < tn.end) {
-      startNode = tn;
+  const hits: Array<{ start: number; end: number }> = [];
+  for (const re of regexes) {
+    re.lastIndex = 0;
+    let m: RegExpExecArray | null = re.exec(combined);
+    while (m) {
+      const len = m[0].length;
+      if (len > 0) {
+        hits.push({ start: m.index, end: m.index + len });
+        if (hits.length >= 200) break;
+      } else {
+        re.lastIndex += 1;
+      }
+      m = re.exec(combined);
     }
-    if (endOffsetGlobal > tn.start && endOffsetGlobal <= tn.end) {
-      endNode = tn;
-      break;
+    if (hits.length > 0) break;
+  }
+  if (hits.length === 0) return [];
+
+  const out: Array<{ range: WebSearchRange; rect: WebRect }> = [];
+  let nodeIdx = 0;
+  for (const hit of hits) {
+    while (nodeIdx < textNodes.length && textNodes[nodeIdx]!.end <= hit.start) {
+      nodeIdx += 1;
+    }
+    const startNode = textNodes[nodeIdx];
+    if (!startNode || hit.start < startNode.start) continue;
+    let endIdx = nodeIdx;
+    while (endIdx < textNodes.length && textNodes[endIdx]!.end < hit.end) {
+      endIdx += 1;
+    }
+    const endNode = textNodes[endIdx];
+    if (!endNode) continue;
+    try {
+      const range = doc.createRange();
+      range.setStart(startNode.node, hit.start - startNode.start);
+      range.setEnd(endNode.node, hit.end - endNode.start);
+      const rect = range.getBoundingClientRect();
+      out.push({ range, rect });
+    } catch {
+      // Skip invalid range.
     }
   }
-  if (!startNode || !endNode) return null;
+  return out;
+}
+
+function paintActiveWebHighlights(spec: ActiveWebHighlightSpec): {
+  activeRange: { range: WebSearchRange; rect: WebRect } | null;
+  targetRow: WebElement | null;
+} {
+  const { scroller, query, matchedText, messageId, occurrenceInMessage } = spec;
+  if (typeof scroller.querySelectorAll !== "function") {
+    return { activeRange: null, targetRow: null };
+  }
+
+  let targetRow: WebElement | null = null;
+  let activeRange: { range: WebSearchRange; rect: WebRect } | null = null;
+  const allRanges: WebSearchRange[] = [];
+  const seenRows = new Set<WebElement>();
+
+  // 1. Resolve the exact target message row(s) first when messageId is known.
+  if (messageId) {
+    const escaped = escapeAttrValue(messageId);
+    const directMatches = scroller.querySelectorAll(`[data-message-id="${escaped}"]`);
+    const targetRanges: Array<{ row: WebElement; hit: { range: WebSearchRange; rect: WebRect } }> = [];
+    for (let i = 0; i < directMatches.length; i += 1) {
+      const candidate = directMatches[i];
+      if (!candidate) continue;
+      seenRows.add(candidate);
+      if (!targetRow) targetRow = candidate;
+      const found = findAllTextRangesInElement(candidate, query, matchedText);
+      for (const hit of found) {
+        allRanges.push(hit.range);
+        targetRanges.push({ row: candidate, hit });
+      }
+    }
+    if (targetRanges.length > 0) {
+      const pickedIdx =
+        occurrenceInMessage >= 0 && occurrenceInMessage < targetRanges.length
+          ? occurrenceInMessage
+          : targetRanges.length - 1;
+      const picked = targetRanges[pickedIdx]!;
+      targetRow = picked.row;
+      activeRange = picked.hit;
+    }
+  }
+
+  // 2. Highlight every other visible occurrence across mounted rows (never stealing targetRow
+  //    when a specific messageId was requested and isn't mounted yet!).
+  const rows = scroller.querySelectorAll("[data-message-id], [data-history-row-id]");
+  const fallbackTargets: Array<{ row: WebElement; hit: { range: WebSearchRange; rect: WebRect } }> = [];
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i];
+    if (!row || seenRows.has(row)) continue;
+    seenRows.add(row);
+    const found = findAllTextRangesInElement(row, query, matchedText);
+    for (const hit of found) {
+      allRanges.push(hit.range);
+      if (!messageId) {
+        fallbackTargets.push({ row, hit });
+      }
+    }
+  }
+
+  if (!messageId && fallbackTargets.length > 0) {
+    const pickedIdx =
+      occurrenceInMessage >= 0 && occurrenceInMessage < fallbackTargets.length
+        ? occurrenceInMessage
+        : fallbackTargets.length - 1;
+    const picked = fallbackTargets[pickedIdx]!;
+    targetRow = picked.row;
+    activeRange = picked.hit;
+  }
 
   try {
-    const range = doc.createRange();
-    range.setStart(startNode.node, pickedIdx - startNode.start);
-    range.setEnd(endNode.node, endOffsetGlobal - endNode.start);
-    const rect = range.getBoundingClientRect();
-    return { range, rect };
+    ensureSearchHighlightStyle();
+    const g = globalThis as unknown as WebSearchGlobals;
+    if (g.CSS?.highlights && typeof g.Highlight === "function") {
+      if (allRanges.length > 0) {
+        g.CSS.highlights.set(SEARCH_ALL_HIGHLIGHT_NAME, new g.Highlight(...allRanges));
+      } else {
+        g.CSS.highlights.delete(SEARCH_ALL_HIGHLIGHT_NAME);
+      }
+      if (activeRange) {
+        g.CSS.highlights.set(SEARCH_ACTIVE_HIGHLIGHT_NAME, new g.Highlight(activeRange.range));
+      } else {
+        g.CSS.highlights.delete(SEARCH_ACTIVE_HIGHLIGHT_NAME);
+      }
+    }
   } catch {
-    return null;
+    // Ignore CSS highlight errors.
   }
+
+  return { activeRange, targetRow };
+}
+
+function ensurePersistentHighlightObserver(spec: ActiveWebHighlightSpec): void {
+  activeHighlightSpec = spec;
+  if (highlightScrollTarget === spec.scroller && highlightObserver) return;
+  stopPersistentHighlightObserver();
+
+  const scheduleRepaint = () => {
+    if (!activeHighlightSpec || highlightRafId !== null) return;
+    if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+      highlightRafId = window.requestAnimationFrame(() => {
+        highlightRafId = null;
+        if (activeHighlightSpec) paintActiveWebHighlights(activeHighlightSpec);
+      });
+    } else if (activeHighlightSpec) {
+      paintActiveWebHighlights(activeHighlightSpec);
+    }
+  };
+
+  highlightScrollTarget = spec.scroller;
+  highlightScrollListener = scheduleRepaint;
+  spec.scroller.addEventListener?.("scroll", scheduleRepaint, false);
+  if (typeof window !== "undefined" && typeof window.MutationObserver === "function") {
+    highlightObserver = new window.MutationObserver(scheduleRepaint);
+    highlightObserver.observe(spec.scroller, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+    });
+  }
+}
+
+export function syncWebSearchHighlightsOnly(
+  scrollEl: unknown,
+  options: {
+    readonly query: string;
+    readonly matchedText: string;
+    readonly messageId: string | null;
+    readonly occurrenceInMessage: number;
+  },
+): void {
+  if (Platform.OS !== "web" || !scrollEl || typeof scrollEl !== "object") return;
+  const scroller = scrollEl as WebElement;
+  const spec: ActiveWebHighlightSpec = {
+    scroller,
+    query: options.query,
+    matchedText: options.matchedText,
+    messageId: options.messageId,
+    occurrenceInMessage: options.occurrenceInMessage,
+  };
+  paintActiveWebHighlights(spec);
+  ensurePersistentHighlightObserver(spec);
 }
 
 export function scrollAndHighlightWebSearchMatch(
   scrollEl: unknown,
   options: {
+    readonly query?: string;
     readonly messageId: string | null;
     readonly matchedText: string;
     readonly occurrenceInMessage: number;
-    readonly topInsetPx?: number;
   },
 ): boolean {
   if (Platform.OS !== "web" || !scrollEl || typeof scrollEl !== "object") return false;
@@ -1340,85 +1595,41 @@ export function scrollAndHighlightWebSearchMatch(
     return false;
   }
 
-  const topInset = options.topInsetPx ?? 84;
-  let targetRow: WebElement | null = null;
-  let matchedRange: { range: WebSearchRange; rect: WebRect } | null = null;
+  const spec: ActiveWebHighlightSpec = {
+    scroller,
+    query: options.query ?? options.matchedText,
+    matchedText: options.matchedText,
+    messageId: options.messageId,
+    occurrenceInMessage: options.occurrenceInMessage,
+  };
 
-  if (options.messageId) {
-    const escaped = escapeAttrValue(options.messageId);
-    const directMatches = scroller.querySelectorAll(`[data-message-id="${escaped}"]`);
-    for (let i = 0; i < directMatches.length; i += 1) {
-      const candidate = directMatches[i];
-      if (!candidate) continue;
-      if (!targetRow) targetRow = candidate;
-      const found = findTextRangeInElement(
-        candidate,
-        options.matchedText,
-        options.occurrenceInMessage,
-      );
-      if (found) {
-        targetRow = candidate;
-        matchedRange = found;
-        break;
-      }
-    }
-  }
+  const { activeRange, targetRow } = paintActiveWebHighlights(spec);
+  ensurePersistentHighlightObserver(spec);
 
-  // Fallback when Cleanly splits an assistant message into sibling plugin rows without the exact
-  // data-message-id or when messageId is absent: search mounted chat rows in order.
-  if (!matchedRange) {
-    const rows = scroller.querySelectorAll("[data-message-id], [data-history-row-id]");
-    let fallbackHitCount = 0;
-    for (let i = 0; i < rows.length; i += 1) {
-      const row = rows[i];
-      if (!row) continue;
-      if (options.messageId && row.getAttribute?.("data-message-id") === options.messageId) {
-        if (!targetRow) targetRow = row;
-      }
-      const found = findTextRangeInElement(
-        row,
-        options.matchedText,
-        options.messageId ? options.occurrenceInMessage : 0,
-      );
-      if (found) {
-        if (!targetRow || options.messageId === null) {
-          if (options.messageId === null && fallbackHitCount < options.occurrenceInMessage) {
-            fallbackHitCount += 1;
-            continue;
-          }
-          targetRow = row;
-          matchedRange = found;
-          break;
-        }
-      }
-    }
-  }
-
-  if (!targetRow && !matchedRange) return false;
+  // If a specific messageId was requested and isn't mounted yet, return false so the caller
+  // waits for virtualizer mount or loads earlier history instead of scrolling to a wrong row.
+  if (!targetRow && !activeRange) return false;
+  const rowRect = targetRow?.getBoundingClientRect?.() ?? null;
+  if (targetRow && (!rowRect || rowRect.height <= 0)) return false;
 
   const containerRect = scroller.getBoundingClientRect();
+  if (containerRect.height <= 0) return false;
+
   const focusRect =
-    matchedRange && (matchedRange.rect.height > 0 || matchedRange.rect.width > 0)
-      ? matchedRange.rect
-      : targetRow?.getBoundingClientRect?.() ?? null;
+    activeRange && (activeRange.rect.height > 0 || activeRange.rect.width > 0)
+      ? activeRange.rect
+      : rowRect;
 
   if (focusRect && typeof scroller.scrollTop === "number") {
-    const delta = focusRect.top - containerRect.top - topInset;
-    const maxScroll = Math.max(0, (scroller.scrollHeight ?? 0) - (scroller.clientHeight ?? 0));
-    const nextTop = Math.max(0, Math.min(maxScroll, scroller.scrollTop + delta));
-    scroller.scrollTop = nextTop;
-  }
-
-  clearWebSearchHighlight();
-  if (matchedRange) {
-    try {
-      ensureSearchHighlightStyle();
-      const g = globalThis as unknown as WebSearchGlobals;
-      if (g.CSS?.highlights && typeof g.Highlight === "function") {
-        g.CSS.highlights.set(SEARCH_HIGHLIGHT_NAME, new g.Highlight(matchedRange.range));
-      }
-    } catch {
-      // Ignore CSS highlight errors.
+    // Center the matched text right in the middle of the chat viewport (matching Forkly).
+    const desiredTop =
+      !activeRange && focusRect.height > containerRect.height * 0.6
+        ? containerRect.top + containerRect.height * 0.25
+        : containerRect.top + (containerRect.height - focusRect.height) / 2;
+    const delta = focusRect.top - desiredTop;
+    if (Math.abs(delta) > 2) {
+      const maxScroll = Math.max(0, (scroller.scrollHeight ?? 0) - (scroller.clientHeight ?? 0));
+      scroller.scrollTop = Math.max(0, Math.min(maxScroll, scroller.scrollTop + delta));
     }
   }
 
