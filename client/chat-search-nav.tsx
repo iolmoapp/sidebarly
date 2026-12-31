@@ -20,9 +20,15 @@ import {
 } from "react-native";
 import * as jsxRuntimeNs from "react/jsx-runtime";
 import { searchAgentMatchesRpc, type ChatSearchMatch } from "../shared/rpc";
+import {
+  extractVisibleSearchText,
+  pickBestSnippetOccurrenceIndex,
+  splitSafeMarkdownBlocks,
+} from "../shared/search-text";
 import { searchAgentMatchesForHost } from "./host-rpc";
 import {
   clearWebSearchHighlight,
+  installWebTopEdgeFadePatch,
   onEscapeKey,
   scheduleWebSearchRaf,
   scrollAndHighlightWebSearchMatch,
@@ -190,6 +196,200 @@ interface NativeListRefLike {
   }) => void;
   scrollToOffset?: (params: { offset: number; animated?: boolean }) => void;
   cancelScroll?: () => void;
+  getState?: () => {
+    scroll?: number;
+    scrollLength?: number;
+    contentLength?: number;
+  };
+}
+
+interface MeasurableNativeNode {
+  measureInWindow?: (cb: (x: number, y: number, width: number, height: number) => void) => void;
+  setNativeProps?: (props: Record<string, unknown>) => void;
+}
+
+interface FiberLike {
+  return?: FiberLike | null;
+  child?: FiberLike | null;
+  sibling?: FiberLike | null;
+  memoizedProps?: Record<string, unknown> | null;
+  stateNode?: unknown;
+}
+
+function isTopEdgeFadeProps(props: Record<string, unknown> | null | undefined): boolean {
+  if (!props || typeof props !== "object") return false;
+  if (props.testID === "sidebar-top-scrim") return true;
+  if (props.edge !== "top") return false;
+  if (
+    typeof props.solidFraction === "number" &&
+    (props.backdrop === "surface0" ||
+      props.backdrop === "surfaceWorkspace" ||
+      props.backdrop === "surfaceSidebar" ||
+      props.backdrop === "surface3")
+  ) {
+    return true;
+  }
+  return typeof props.gradientId === "string" && props.gradientId.startsWith("edge-fade-");
+}
+
+function hideFiberHostNodes(root: FiberLike): number {
+  let hidden = 0;
+  const fabricMgr = (
+    globalThis as {
+      nativeFabricUIManager?: {
+        setNativeProps?: (node: unknown, props: Record<string, unknown>) => void;
+      };
+    }
+  ).nativeFabricUIManager;
+  const queue: Array<{ f: FiberLike; depth: number }> = [{ f: root, depth: 0 }];
+  let visited = 0;
+  while (queue.length > 0 && visited < 32) {
+    const cur = queue.shift()!;
+    visited += 1;
+    const sn = cur.f.stateNode as {
+      node?: unknown;
+      setNativeProps?: (p: Record<string, unknown>) => void;
+      canonical?: { setNativeProps?: (p: Record<string, unknown>) => void } | null;
+    } | null | undefined;
+    if (sn && typeof sn === "object") {
+      if (sn.node && typeof fabricMgr?.setNativeProps === "function") {
+        try {
+          fabricMgr.setNativeProps(sn.node, {
+            opacity: 0,
+            height: 0,
+            width: 0,
+            display: "none",
+            pointerEvents: "none",
+          });
+          hidden += 1;
+        } catch {
+          // Ignore Fabric setNativeProps rejection on unsupported child view.
+        }
+      }
+      const target =
+        typeof sn.setNativeProps === "function"
+          ? sn
+          : typeof sn.canonical?.setNativeProps === "function"
+            ? sn.canonical
+            : null;
+      if (target?.setNativeProps) {
+        try {
+          target.setNativeProps({
+            style: { opacity: 0, height: 0, width: 0, display: "none" },
+            opacity: 0,
+            pointerEvents: "none",
+          });
+          hidden += 1;
+        } catch {
+          // Ignore non-mutable host node.
+        }
+      }
+    }
+    if (cur.depth < 6) {
+      let ch = cur.f.child ?? null;
+      while (ch) {
+        queue.push({ f: ch, depth: cur.depth + 1 });
+        ch = ch.sibling ?? null;
+      }
+    }
+  }
+  return hidden;
+}
+
+/**
+ * Hides any Paseo top EdgeFade blackout gradient that already mounted before Sidebarly loaded
+ * (e.g. FloatingHeaderLayout on cold boot or hot reload). Safe no-op if fiber handle is absent.
+ */
+function hideMountedTopEdgeFades(hostNode: unknown): void {
+  if (Platform.OS === "web" || !hostNode || typeof hostNode !== "object") return;
+  const rec = hostNode as Record<string, unknown>;
+  const start = (rec.__internalInstanceHandle ??
+    rec._internalFiberInstanceHandleDEV ??
+    rec._internalInstanceHandle ??
+    null) as FiberLike | null;
+  if (!start || typeof start !== "object") return;
+
+  // Walk all the way up to the FiberRoot, skipping our own already-visited child branch (`prev`)
+  // so every sibling subtree (FloatingHeaderLayout overlay, SidebarListScroll scrim) is reached in O(1).
+  let prev: FiberLike = start;
+  let anc: FiberLike | null = start.return ?? null;
+  for (let up = 0; up < 200 && anc; up += 1) {
+    let sib = anc.child ?? null;
+    while (sib) {
+      if (sib !== prev) {
+        const queue: Array<{ f: FiberLike; depth: number }> = [{ f: sib, depth: 0 }];
+        let seen = 0;
+        while (queue.length > 0 && seen < 160) {
+          const cur = queue.shift()!;
+          seen += 1;
+          if (isTopEdgeFadeProps(cur.f.memoizedProps)) {
+            hideFiberHostNodes(cur.f);
+            continue;
+          }
+          if (cur.depth < 10) {
+            let ch = cur.f.child ?? null;
+            while (ch) {
+              queue.push({ f: ch, depth: cur.depth + 1 });
+              ch = ch.sibling ?? null;
+            }
+          }
+        }
+      }
+      sib = sib.sibling ?? null;
+    }
+    prev = anc;
+    anc = anc.return ?? null;
+  }
+}
+
+interface NativeRowHit {
+  readonly matchedText: string;
+  readonly snippet: string;
+}
+
+interface NativeRowSlot {
+  readonly id: number;
+  readonly order: number;
+  hits: readonly NativeRowHit[];
+  measuredY: number | null;
+  measuredHeight: number | null;
+  measure?: (cb: (y: number, height: number) => void) => void;
+}
+
+interface NativeRowCoordinator {
+  rowIndex: number;
+  rowMsgId: string | null;
+  rowAltIds: readonly string[];
+  rowSeq: number | null;
+  nextSlotId: number;
+  nextOrder: number;
+  version: number;
+  readonly slots: Map<number, NativeRowSlot>;
+  readonly listeners: Set<() => void>;
+  setRowBoxNode(node: MeasurableNativeNode | null): void;
+  registerSlot(
+    order: number,
+    hits: readonly NativeRowHit[],
+    measure?: (cb: (y: number, height: number) => void) => void,
+  ): number;
+  updateSlot(
+    id: number,
+    hits: readonly NativeRowHit[],
+    measure?: (cb: (y: number, height: number) => void) => void,
+  ): void;
+  unregisterSlot(id: number): void;
+  allocateOrder(): number;
+  subscribe(listener: () => void): () => void;
+  getSnapshot(): number;
+  getOrderedFlatHits(): {
+    readonly flat: ReadonlyArray<{ readonly slotId: number; readonly localIdx: number; readonly hit: NativeRowHit }>;
+    readonly startBySlotId: ReadonlyMap<number, number>;
+  };
+  measureAndCenterSlot(
+    hl: ChatSearchHighlightValue,
+    cb: (rect: { y: number; height: number } | null) => void,
+  ): void;
+  refreshMeasurements(): void;
 }
 
 interface ChatSearchHostHandle {
@@ -197,18 +397,345 @@ interface ChatSearchHostHandle {
   setNativeListRef(ref: NativeListRefLike | null): void;
   setNativeListData(data: readonly unknown[]): void;
   setNativeDisengageFollow(fn: (() => void) | null): void;
+  noteNativeScroll(offsetY: number): void;
+  registerNativeRow(coord: NativeRowCoordinator): () => void;
   setHistoryLoader(loader: { hasOlderHistory: boolean; canLoadEarlier: boolean; onLoadEarlier: () => void } | null): void;
 }
 
 interface ChatSearchHighlightValue {
+  readonly searchReqId: number;
   readonly query: string;
   readonly activeMatchedText: string;
+  readonly activeSnippet: string;
+  readonly activeMessageId: string | null;
+  readonly activeSeq: number | null;
+  readonly activeRowIndex: number;
+  readonly activeOccurrenceInMessage: number;
+  readonly activeExpectedCount: number;
+  readonly jumpRev: number;
   readonly terms: readonly string[];
   readonly regex: RegExp | null;
 }
 
 const ChatSearchHostContext = createContext<ChatSearchHostHandle | null>(null);
 const ChatSearchHighlightContext = createContext<ChatSearchHighlightValue | null>(null);
+const ChatSearchRowContext = createContext<NativeRowCoordinator | null>(null);
+const InsideNativeMarkdownContext = createContext<boolean>(false);
+
+const NATIVE_OTHER_HL_BG = "rgba(250, 204, 21, 0.32)";
+const NATIVE_OTHER_HL_BG_INT = 0x52facc15 | 0;
+const NATIVE_ACTIVE_HL_BG = "#fb923c";
+const NATIVE_ACTIVE_HL_BG_INT = 0xfffb923c | 0;
+const NATIVE_ACTIVE_HL_FG = "#111827";
+const NATIVE_ACTIVE_HL_FG_INT = 0xff111827 | 0;
+
+function rowMatchesHighlight(
+  row: Pick<NativeRowCoordinator, "rowIndex" | "rowMsgId" | "rowAltIds" | "rowSeq">,
+  hl: ChatSearchHighlightValue,
+): boolean {
+  // When Paseo splits one assistant message across multiple LegendList rows (intro, UI card, footer),
+  // activeRowIndex pinpoints the exact chunk that owns the current occurrence.
+  if (hl.activeRowIndex >= 0 && row.rowIndex >= 0) {
+    return row.rowIndex === hl.activeRowIndex;
+  }
+  if (hl.activeMessageId) {
+    if (row.rowMsgId === hl.activeMessageId || row.rowAltIds.includes(hl.activeMessageId)) {
+      return true;
+    }
+  }
+  if (hl.activeSeq !== null && row.rowSeq !== null && row.rowSeq === hl.activeSeq) {
+    return true;
+  }
+  return false;
+}
+
+function createNativeRowCoordinator(
+  initial: { rowIndex: number; rowMsgId: string | null; rowAltIds: readonly string[]; rowSeq: number | null },
+): NativeRowCoordinator {
+  let notifyQueued = false;
+  let measureQueued = false;
+  let rowBoxNode: MeasurableNativeNode | null = null;
+
+  // Strictly transitive visual top-to-bottom sort: slots with measuredY sort by measuredY;
+  // any slot whose measuredY is still null inherits a monotonic key from its preceding measured slot by order.
+  const sortSlotsTopToBottom = (): NativeRowSlot[] => {
+    const byOrder = [...coord.slots.values()].sort((a, b) => a.order - b.order || a.id - b.id);
+    const keyById = new Map<number, number>();
+    let lastMeasuredY: number | null = null;
+    for (const s of byOrder) {
+      if (s.measuredY !== null) {
+        keyById.set(s.id, s.measuredY);
+        lastMeasuredY = s.measuredY;
+      } else if (lastMeasuredY !== null) {
+        keyById.set(s.id, lastMeasuredY + 1 + s.order * 0.001);
+      } else {
+        keyById.set(s.id, Number.POSITIVE_INFINITY);
+      }
+    }
+    return byOrder.sort((a, b) => {
+      const ka = keyById.get(a.id) ?? Number.POSITIVE_INFINITY;
+      const kb = keyById.get(b.id) ?? Number.POSITIVE_INFINITY;
+      if (ka !== kb && Number.isFinite(ka) && Number.isFinite(kb) && Math.abs(ka - kb) > 4) {
+        return ka - kb;
+      }
+      return a.order - b.order || a.id - b.id;
+    });
+  };
+
+  const coord: NativeRowCoordinator = {
+    rowIndex: initial.rowIndex,
+    rowMsgId: initial.rowMsgId,
+    rowAltIds: initial.rowAltIds,
+    rowSeq: initial.rowSeq,
+    nextSlotId: 1,
+    nextOrder: 0,
+    version: 0,
+    slots: new Map(),
+    listeners: new Set(),
+    setRowBoxNode(node) {
+      rowBoxNode = node;
+    },
+    allocateOrder() {
+      const o = coord.nextOrder;
+      coord.nextOrder += 1;
+      return o;
+    },
+    registerSlot(order, hits, measure) {
+      const id = coord.nextSlotId;
+      coord.nextSlotId += 1;
+      coord.slots.set(id, { id, order, hits, measuredY: null, measuredHeight: null, measure });
+      scheduleNotify();
+      coord.refreshMeasurements();
+      return id;
+    },
+    updateSlot(id, hits, measure) {
+      const prev = coord.slots.get(id);
+      if (!prev) return;
+      const sameLen = prev.hits.length === hits.length;
+      const sameText =
+        sameLen &&
+        prev.hits.every((h, idx) => h.matchedText === hits[idx]!.matchedText && h.snippet === hits[idx]!.snippet);
+      prev.measure = measure;
+      if (!sameText) {
+        prev.hits = hits;
+        scheduleNotify();
+      }
+    },
+    unregisterSlot(id) {
+      if (coord.slots.delete(id)) {
+        scheduleNotify();
+      }
+    },
+    subscribe(listener) {
+      coord.listeners.add(listener);
+      return () => {
+        coord.listeners.delete(listener);
+      };
+    },
+    getSnapshot() {
+      return coord.version;
+    },
+    getOrderedFlatHits() {
+      const ordered = sortSlotsTopToBottom();
+      const flat: Array<{ slotId: number; localIdx: number; hit: NativeRowHit }> = [];
+      const startBySlotId = new Map<number, number>();
+      for (const slot of ordered) {
+        startBySlotId.set(slot.id, flat.length);
+        for (let i = 0; i < slot.hits.length; i += 1) {
+          flat.push({ slotId: slot.id, localIdx: i, hit: slot.hits[i]! });
+        }
+      }
+      return { flat, startBySlotId };
+    },
+    refreshMeasurements() {
+      if (measureQueued) return;
+      measureQueued = true;
+      setTimeout(() => {
+        measureQueued = false;
+        const allSlots = [...coord.slots.values()];
+        if (allSlots.length <= 1) return;
+        const prevSig = sortSlotsTopToBottom().map((s) => s.id).join(",");
+        let remaining = allSlots.length;
+        const doneOne = () => {
+          remaining -= 1;
+          if (remaining === 0) {
+            const nextSig = sortSlotsTopToBottom().map((s) => s.id).join(",");
+            if (nextSig !== prevSig) {
+              scheduleNotify();
+            }
+          }
+        };
+        for (const slot of allSlots) {
+          if (!slot.measure) {
+            doneOne();
+            continue;
+          }
+          try {
+            slot.measure((y, height) => {
+              if (height > 0 || y !== 0) {
+                slot.measuredY = y;
+                slot.measuredHeight = height;
+              }
+              doneOne();
+            });
+          } catch {
+            doneOne();
+          }
+        }
+      }, 60);
+    },
+    measureAndCenterSlot(hl, cb) {
+      const allSlots = [...coord.slots.values()];
+      if (allSlots.length === 0) {
+        cb(null);
+        return;
+      }
+      const prevOrderSig = sortSlotsTopToBottom().map((s) => s.id).join(",");
+      let remaining = allSlots.length;
+      let finished = false;
+
+      const finish = () => {
+        if (finished) return;
+        finished = true;
+        const nextOrderSig = sortSlotsTopToBottom().map((s) => s.id).join(",");
+        if (nextOrderSig !== prevOrderSig) {
+          scheduleNotify();
+        }
+        const { flat } = coord.getOrderedFlatHits();
+        if (flat.length === 0) {
+          cb(null);
+          return;
+        }
+        const pickedFlatIdx = pickBestSnippetOccurrenceIndex(
+          flat.map((f) => f.hit),
+          hl.activeOccurrenceInMessage,
+          hl.activeSnippet,
+          hl.activeExpectedCount,
+        );
+        const picked = flat[pickedFlatIdx];
+        const slot = picked ? coord.slots.get(picked.slotId) : undefined;
+        if (slot && slot.measuredY !== null && (slot.measuredHeight ?? 0) > 0) {
+          cb({ y: slot.measuredY, height: slot.measuredHeight! });
+          return;
+        }
+        // Fallback when nested inline <Text> (e.g. inside Pressable links) reports empty bounds:
+        // interpolate vertically across the row's measured container box.
+        if (rowBoxNode?.measureInWindow) {
+          try {
+            rowBoxNode.measureInWindow((_rx, ry, _rw, rh) => {
+              if (rh > 0) {
+                const frac = (pickedFlatIdx + 0.5) / Math.max(1, flat.length);
+                cb({ y: ry + rh * frac - 12, height: 24 });
+              } else {
+                cb(null);
+              }
+            });
+            return;
+          } catch {
+            // Fall through.
+          }
+        }
+        cb(null);
+      };
+
+      // Safety timeout in case a detached native node drops its measureInWindow callback.
+      const guardTimer = setTimeout(finish, 120);
+      for (const slot of allSlots) {
+        if (!slot.measure) {
+          remaining -= 1;
+          if (remaining === 0) {
+            clearTimeout(guardTimer);
+            finish();
+          }
+          continue;
+        }
+        try {
+          slot.measure((y, height) => {
+            if (height > 0 || y !== 0) {
+              slot.measuredY = y;
+              slot.measuredHeight = height;
+            }
+            remaining -= 1;
+            if (remaining === 0) {
+              clearTimeout(guardTimer);
+              finish();
+            }
+          });
+        } catch {
+          remaining -= 1;
+          if (remaining === 0) {
+            clearTimeout(guardTimer);
+            finish();
+          }
+        }
+      }
+    },
+  };
+
+  function scheduleNotify() {
+    if (notifyQueued) return;
+    notifyQueued = true;
+    queueMicrotask(() => {
+      notifyQueued = false;
+      coord.version += 1;
+      for (const listener of coord.listeners) {
+        try {
+          listener();
+        } catch {
+          // Ignore subscriber error.
+        }
+      }
+    });
+  }
+
+  return coord;
+}
+
+const EMPTY_STRING_LIST: readonly string[] = [];
+
+function ChatSearchRowScope({
+  rowIndex,
+  rowMsgId,
+  rowAltIds,
+  rowSeq,
+  children,
+}: {
+  readonly rowIndex: number;
+  readonly rowMsgId: string | null;
+  readonly rowAltIds: readonly string[];
+  readonly rowSeq: number | null;
+  readonly children: ReactNode;
+}) {
+  const host = useContext(ChatSearchHostContext);
+
+  const coordRef = useRef<NativeRowCoordinator | null>(null);
+  if (!coordRef.current) {
+    coordRef.current = createNativeRowCoordinator({ rowIndex, rowMsgId, rowAltIds, rowSeq });
+  }
+  const coord = coordRef.current;
+  coord.rowIndex = rowIndex;
+  coord.rowMsgId = rowMsgId;
+  coord.rowAltIds = rowAltIds;
+  coord.rowSeq = rowSeq;
+
+  useEffect(() => {
+    if (!host) return;
+    return host.registerNativeRow(coord);
+  }, [host, coord, rowIndex, rowMsgId, rowSeq]);
+
+  return (
+    <ChatSearchRowContext.Provider value={coord}>
+      <View
+        collapsable={false}
+        ref={(node) => {
+          coord.setRowBoxNode((node as unknown as MeasurableNativeNode | null) ?? null);
+        }}
+      >
+        {children}
+      </View>
+    </ChatSearchRowContext.Provider>
+  );
+}
 
 function escapeRegexLiteral(val: string): string {
   return val.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -261,11 +788,52 @@ function textMayContainTerm(value: unknown, terms: readonly string[]): boolean {
   return false;
 }
 
+function collectHitsInPlainString(str: string, regex: RegExp): NativeRowHit[] {
+  regex.lastIndex = 0;
+  const out: NativeRowHit[] = [];
+  let m: RegExpExecArray | null = regex.exec(str);
+  while (m) {
+    const full = m[0];
+    if (!full) {
+      regex.lastIndex += 1;
+      m = regex.exec(str);
+      continue;
+    }
+    const s = Math.max(0, m.index - 32);
+    const e = Math.min(str.length, m.index + full.length + 48);
+    out.push({
+      matchedText: full,
+      snippet: str.slice(s, e).replace(/\s+/g, " ").trim(),
+    });
+    if (out.length >= 100) break;
+    m = regex.exec(str);
+  }
+  return out;
+}
+
+function collectHitsFromTextChildren(rawChildren: unknown, regex: RegExp): NativeRowHit[] {
+  if (typeof rawChildren === "string") {
+    return collectHitsInPlainString(rawChildren, regex);
+  }
+  if (Array.isArray(rawChildren)) {
+    const out: NativeRowHit[] = [];
+    for (const child of rawChildren) {
+      if (typeof child === "string") {
+        out.push(...collectHitsInPlainString(child, regex));
+      }
+    }
+    return out;
+  }
+  return [];
+}
+
 function highlightNativeStringNode(
   str: string,
   regex: RegExp,
   origJsx: JsxFn,
   keyPrefix: string,
+  activeLocalIdx: number,
+  counter: { idx: number },
 ): ReactNode {
   regex.lastIndex = 0;
   const parts: ReactNode[] = [];
@@ -282,15 +850,21 @@ function highlightNativeStringNode(
     if (m.index > lastIndex) {
       parts.push(str.slice(lastIndex, m.index));
     }
+    const isActive = counter.idx === activeLocalIdx;
+    counter.idx += 1;
     parts.push(
       origJsx(
         Text,
         {
           __sidebarlyHl: true,
-          style: {
-            backgroundColor: "#fb923c",
-            color: "#111827",
-          },
+          style: isActive
+            ? {
+                backgroundColor: NATIVE_ACTIVE_HL_BG,
+                color: NATIVE_ACTIVE_HL_FG,
+              }
+            : {
+                backgroundColor: NATIVE_OTHER_HL_BG,
+              },
           children: full,
         },
         `${keyPrefix}-${matchIdx}`,
@@ -308,6 +882,142 @@ function highlightNativeStringNode(
   return parts;
 }
 
+function useSlotActiveLocalIndex(
+  row: NativeRowCoordinator | null,
+  hl: ChatSearchHighlightValue,
+  hits: readonly NativeRowHit[],
+  nodeRef: { current: MeasurableNativeNode | null },
+): number {
+  const orderRef = useRef<number | null>(null);
+  if (row && orderRef.current === null) {
+    orderRef.current = row.allocateOrder();
+  }
+  const slotIdRef = useRef<number | null>(null);
+
+  const measureFn = useCallback(
+    (cb: (y: number, height: number) => void) => {
+      const node = nodeRef.current;
+      if (node && typeof node.measureInWindow === "function") {
+        node.measureInWindow((_x, y, _w, h) => cb(y, h));
+      } else {
+        cb(0, 0);
+      }
+    },
+    [nodeRef],
+  );
+
+  useEffect(() => {
+    if (!row || hits.length === 0) {
+      if (row && slotIdRef.current !== null) {
+        row.unregisterSlot(slotIdRef.current);
+        slotIdRef.current = null;
+      }
+      return;
+    }
+    if (slotIdRef.current === null) {
+      slotIdRef.current = row.registerSlot(orderRef.current ?? 0, hits, measureFn);
+    } else {
+      row.updateSlot(slotIdRef.current, hits, measureFn);
+    }
+  }, [row, hits, measureFn]);
+
+  useEffect(() => {
+    return () => {
+      if (row && slotIdRef.current !== null) {
+        row.unregisterSlot(slotIdRef.current);
+        slotIdRef.current = null;
+      }
+    };
+  }, [row]);
+
+  useSyncExternalStore(
+    useCallback((cb) => (row ? row.subscribe(cb) : () => {}), [row]),
+    () => (row ? row.getSnapshot() : 0),
+    () => 0,
+  );
+
+  if (!row || slotIdRef.current === null || !rowMatchesHighlight(row, hl)) {
+    return -1;
+  }
+  const { flat, startBySlotId } = row.getOrderedFlatHits();
+  if (flat.length === 0) return -1;
+  const start = startBySlotId.get(slotIdRef.current);
+  if (start === undefined) return -1;
+  const pickedFlatIdx = pickBestSnippetOccurrenceIndex(
+    flat.map((f) => f.hit),
+    hl.activeOccurrenceInMessage,
+    hl.activeSnippet,
+    hl.activeExpectedCount,
+  );
+  if (pickedFlatIdx >= start && pickedFlatIdx < start + hits.length) {
+    return pickedFlatIdx - start;
+  }
+  return -1;
+}
+
+function SidebarlyNativeHighlightTextActive({
+  origType,
+  origProps,
+  origFn,
+  origJsx,
+  hl,
+}: {
+  readonly origType: unknown;
+  readonly origProps: Record<string, unknown>;
+  readonly origFn: JsxFn;
+  readonly origJsx: JsxFn;
+  readonly hl: ChatSearchHighlightValue;
+}) {
+  const row = useContext(ChatSearchRowContext);
+  const nodeRef = useRef<MeasurableNativeNode | null>(null);
+  const origRefLatest = useRef(origProps.ref);
+  origRefLatest.current = origProps.ref;
+  const mergedRef = useCallback((node: unknown) => {
+    nodeRef.current = (node as MeasurableNativeNode | null) ?? null;
+    assignRef(origRefLatest.current, node);
+  }, []);
+
+  const origOnLayoutLatest = useRef<((ev: unknown) => void) | undefined>(
+    typeof origProps.onLayout === "function" ? (origProps.onLayout as (ev: unknown) => void) : undefined,
+  );
+  origOnLayoutLatest.current =
+    typeof origProps.onLayout === "function" ? (origProps.onLayout as (ev: unknown) => void) : undefined;
+  const handleLayout = useCallback(
+    (ev: unknown) => {
+      origOnLayoutLatest.current?.(ev);
+      row?.refreshMeasurements();
+    },
+    [row],
+  );
+
+  const hits = hl.regex ? collectHitsFromTextChildren(origProps.children, hl.regex) : [];
+  const activeLocalIdx = useSlotActiveLocalIndex(row, hl, hits, nodeRef);
+
+  if (!hl.regex || hits.length === 0) {
+    return origFn(origType, origProps) as ReactNode;
+  }
+
+  const counter = { idx: 0 };
+  const rawChildren = origProps.children;
+  let nextChildren: unknown = rawChildren;
+  if (typeof rawChildren === "string") {
+    nextChildren = highlightNativeStringNode(rawChildren, hl.regex, origJsx, "hl", activeLocalIdx, counter);
+  } else if (Array.isArray(rawChildren)) {
+    nextChildren = rawChildren.map((child, idx) =>
+      typeof child === "string"
+        ? highlightNativeStringNode(child, hl.regex!, origJsx, `hl-${idx}`, activeLocalIdx, counter)
+        : child,
+    );
+  }
+  return origFn(origType, {
+    ...origProps,
+    __sidebarlyHl: true,
+    ref: mergedRef,
+    onLayout: handleLayout,
+    children: nextChildren,
+  }) as ReactNode;
+}
+
 function SidebarlyNativeHighlightText({
   origType,
   origProps,
@@ -320,28 +1030,32 @@ function SidebarlyNativeHighlightText({
   readonly origJsx: JsxFn;
 }) {
   const hl = useContext(ChatSearchHighlightContext);
-  if (!hl?.regex || !textMayContainTerm(origProps.children, hl.terms)) {
+  const insideMd = useContext(InsideNativeMarkdownContext);
+  if (insideMd || !hl?.regex || !textMayContainTerm(origProps.children, hl.terms)) {
     return origFn(origType, origProps) as ReactNode;
   }
-  const rawChildren = origProps.children;
-  let nextChildren: unknown = rawChildren;
-  if (typeof rawChildren === "string") {
-    nextChildren = highlightNativeStringNode(rawChildren, hl.regex, origJsx, "hl");
-  } else if (Array.isArray(rawChildren)) {
-    nextChildren = rawChildren.map((child, idx) =>
-      typeof child === "string"
-        ? highlightNativeStringNode(child, hl.regex!, origJsx, `hl-${idx}`)
-        : child,
-    );
-  }
-  return origFn(origType, { ...origProps, __sidebarlyHl: true, children: nextChildren }) as ReactNode;
+  return (
+    <SidebarlyNativeHighlightTextActive
+      origType={origType}
+      origProps={origProps}
+      origFn={origFn}
+      origJsx={origJsx}
+      hl={hl}
+    />
+  );
 }
 
 const MD_PROTECTED_TOKEN_RE =
   /(```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]+`|==[^=\n]+==|!?\[[^\]\n]*\]\([^)\n]*\)|<[^>\n]+>|https?:\/\/[^\s<>)\]]+|\$\$[\s\S]*?\$\$)/g;
 const MD_UNSAFE_MATCH_CHARS_RE = /[`*_~=[\]()\\<>#\n]/;
 
-function wrapMarkdownProseMatches(prose: string, regex: RegExp): string {
+function wrapMarkdownProseMatches(
+  prose: string,
+  regex: RegExp,
+  onlyOccurrenceIdx: number | null,
+  counter: { idx: number },
+  hitsOut?: NativeRowHit[],
+): string {
   regex.lastIndex = 0;
   let out = "";
   let lastIndex = 0;
@@ -361,9 +1075,21 @@ function wrapMarkdownProseMatches(prose: string, regex: RegExp): string {
       prevChar !== "=" &&
       nextChar !== "=";
     if (safeToWrap) {
-      out += prose.slice(lastIndex, m.index);
-      out += `==${full}==`;
-      lastIndex = m.index + full.length;
+      const occ = counter.idx;
+      counter.idx += 1;
+      if (hitsOut) {
+        const s = Math.max(0, m.index - 32);
+        const e = Math.min(prose.length, m.index + full.length + 48);
+        hitsOut.push({
+          matchedText: full,
+          snippet: prose.slice(s, e).replace(/\s+/g, " ").trim(),
+        });
+      }
+      if (onlyOccurrenceIdx === null || onlyOccurrenceIdx === occ) {
+        out += prose.slice(lastIndex, m.index);
+        out += `==${full}==`;
+        lastIndex = m.index + full.length;
+      }
       count += 1;
       if (count >= 120) break;
     }
@@ -373,23 +1099,35 @@ function wrapMarkdownProseMatches(prose: string, regex: RegExp): string {
   return out + prose.slice(lastIndex);
 }
 
-function highlightNativeMarkdownString(markdown: string, regex: RegExp): string {
-  if (!markdown) return markdown;
+function highlightNativeMarkdownString(
+  markdown: string,
+  regex: RegExp,
+  onlyOccurrenceIdx: number | null = null,
+): { readonly markdown: string; readonly hits: NativeRowHit[] } {
+  const hits: NativeRowHit[] = [];
+  if (!markdown) return { markdown, hits };
   MD_PROTECTED_TOKEN_RE.lastIndex = 0;
+  const counter = { idx: 0 };
   let out = "";
   let lastIndex = 0;
   let m: RegExpExecArray | null = MD_PROTECTED_TOKEN_RE.exec(markdown);
   while (m) {
     const token = m[0];
     if (m.index > lastIndex) {
-      out += wrapMarkdownProseMatches(markdown.slice(lastIndex, m.index), regex);
+      out += wrapMarkdownProseMatches(
+        markdown.slice(lastIndex, m.index),
+        regex,
+        onlyOccurrenceIdx,
+        counter,
+        hits,
+      );
     }
     if (token.startsWith("[") && !token.includes("`")) {
       const splitIdx = token.indexOf("](");
       if (splitIdx > 1) {
         const label = token.slice(1, splitIdx);
         const rest = token.slice(splitIdx);
-        out += `[${wrapMarkdownProseMatches(label, regex)}${rest}`;
+        out += `[${wrapMarkdownProseMatches(label, regex, onlyOccurrenceIdx, counter, hits)}${rest}`;
       } else {
         out += token;
       }
@@ -400,9 +1138,139 @@ function highlightNativeMarkdownString(markdown: string, regex: RegExp): string 
     m = MD_PROTECTED_TOKEN_RE.exec(markdown);
   }
   if (lastIndex < markdown.length) {
-    out += wrapMarkdownProseMatches(markdown.slice(lastIndex), regex);
+    out += wrapMarkdownProseMatches(
+      markdown.slice(lastIndex),
+      regex,
+      onlyOccurrenceIdx,
+      counter,
+      hits,
+    );
   }
-  return out;
+  return { markdown: out, hits };
+}
+
+function SidebarlyNativeMarkdownBlock({
+  origType,
+  origProps,
+  origFn,
+  blockMarkdown,
+  hl,
+}: {
+  readonly origType: unknown;
+  readonly origProps: Record<string, unknown>;
+  readonly origFn: JsxFn;
+  readonly blockMarkdown: string;
+  readonly hl: ChatSearchHighlightValue;
+}) {
+  const row = useContext(ChatSearchRowContext);
+  const boxRef = useRef<MeasurableNativeNode | null>(null);
+  const scan = hl.regex
+    ? highlightNativeMarkdownString(blockMarkdown, hl.regex, null)
+    : { markdown: blockMarkdown, hits: [] as NativeRowHit[] };
+  const activeLocalIdx = useSlotActiveLocalIndex(row, hl, scan.hits, boxRef);
+
+  if (!hl.regex || scan.hits.length === 0) {
+    return (
+      <InsideNativeMarkdownContext.Provider value={true}>
+        {origFn(origType, { ...origProps, __sidebarlyMdHl: true, markdown: blockMarkdown }) as ReactNode}
+      </InsideNativeMarkdownContext.Provider>
+    );
+  }
+
+  const isActiveBlock = activeLocalIdx >= 0;
+  // When a single paragraph contains multiple matches and owns the active match, highlight only
+  // the active occurrence in vivid orange so stepping Prev/Next visibly moves the selection.
+  const finalMarkdown =
+    isActiveBlock && scan.hits.length > 1
+      ? highlightNativeMarkdownString(blockMarkdown, hl.regex, activeLocalIdx).markdown
+      : scan.markdown;
+
+  const existingFlags =
+    origProps.md4cFlags && typeof origProps.md4cFlags === "object"
+      ? (origProps.md4cFlags as Record<string, unknown>)
+      : {};
+  const existingStyle =
+    origProps.markdownStyle && typeof origProps.markdownStyle === "object"
+      ? (origProps.markdownStyle as Record<string, unknown>)
+      : {};
+  const isProcessedStyle =
+    typeof (existingStyle.paragraph as { color?: unknown } | undefined)?.color === "number" ||
+    typeof (existingStyle.code as { color?: unknown } | undefined)?.color === "number";
+  // Active match: vivid solid orange + dark ink; other visible matches: soft amber inheriting theme ink.
+  const highlightStyle = isActiveBlock
+    ? {
+        backgroundColor: isProcessedStyle ? NATIVE_ACTIVE_HL_BG_INT : NATIVE_ACTIVE_HL_BG,
+        color: isProcessedStyle ? NATIVE_ACTIVE_HL_FG_INT : NATIVE_ACTIVE_HL_FG,
+      }
+    : {
+        backgroundColor: isProcessedStyle ? NATIVE_OTHER_HL_BG_INT : NATIVE_OTHER_HL_BG,
+      };
+
+  return (
+    <InsideNativeMarkdownContext.Provider value={true}>
+      <View
+        collapsable={false}
+        ref={(node) => {
+          boxRef.current = (node as unknown as MeasurableNativeNode | null) ?? null;
+        }}
+      >
+        {origFn(origType, {
+          ...origProps,
+          __sidebarlyMdHl: true,
+          markdown: finalMarkdown,
+          md4cFlags: { ...existingFlags, highlight: true },
+          markdownStyle: { ...existingStyle, highlight: highlightStyle },
+        }) as ReactNode}
+      </View>
+    </InsideNativeMarkdownContext.Provider>
+  );
+}
+
+function SidebarlyNativeHighlightMarkdownActive({
+  origType,
+  origProps,
+  origFn,
+  rawMarkdown,
+  hl,
+}: {
+  readonly origType: unknown;
+  readonly origProps: Record<string, unknown>;
+  readonly origFn: JsxFn;
+  readonly rawMarkdown: string;
+  readonly hl: ChatSearchHighlightValue;
+}) {
+  const blocks = splitSafeMarkdownBlocks(rawMarkdown);
+  const matchingBlockCount =
+    blocks.length > 1 && hl.regex
+      ? blocks.filter((b) => textMayContainTerm(extractVisibleSearchText(b), hl.terms)).length
+      : 0;
+
+  if (blocks.length > 1 && matchingBlockCount >= 2) {
+    return (
+      <View style={{ gap: 10 }}>
+        {blocks.map((block, idx) => (
+          <SidebarlyNativeMarkdownBlock
+            key={idx}
+            origType={origType}
+            origProps={origProps}
+            origFn={origFn}
+            blockMarkdown={block}
+            hl={hl}
+          />
+        ))}
+      </View>
+    );
+  }
+
+  return (
+    <SidebarlyNativeMarkdownBlock
+      origType={origType}
+      origProps={origProps}
+      origFn={origFn}
+      blockMarkdown={rawMarkdown}
+      hl={hl}
+    />
+  );
 }
 
 function SidebarlyNativeHighlightMarkdown({
@@ -415,37 +1283,20 @@ function SidebarlyNativeHighlightMarkdown({
   readonly origFn: JsxFn;
 }) {
   const hl = useContext(ChatSearchHighlightContext);
+  const insideMd = useContext(InsideNativeMarkdownContext);
   const rawMarkdown = typeof origProps.markdown === "string" ? origProps.markdown : "";
-  if (!hl?.regex || !rawMarkdown || !textMayContainTerm(rawMarkdown, hl.terms)) {
+  if (insideMd || !hl?.regex || !rawMarkdown || !textMayContainTerm(rawMarkdown, hl.terms)) {
     return origFn(origType, origProps) as ReactNode;
   }
-  const highlightedMarkdown = highlightNativeMarkdownString(rawMarkdown, hl.regex);
-  if (highlightedMarkdown === rawMarkdown) {
-    return origFn(origType, origProps) as ReactNode;
-  }
-  const existingFlags =
-    origProps.md4cFlags && typeof origProps.md4cFlags === "object"
-      ? (origProps.md4cFlags as Record<string, unknown>)
-      : {};
-  const existingStyle =
-    origProps.markdownStyle && typeof origProps.markdownStyle === "object"
-      ? (origProps.markdownStyle as Record<string, unknown>)
-      : {};
-  const isProcessedStyle =
-    typeof (existingStyle.paragraph as { color?: unknown } | undefined)?.color === "number" ||
-    typeof (existingStyle.code as { color?: unknown } | undefined)?.color === "number";
-  // React Native native color ints are signed 32-bit ARGB (same output as processColor).
-  const highlightStyle = {
-    backgroundColor: isProcessedStyle ? (0xfffb923c | 0) : "#fb923c",
-    color: isProcessedStyle ? (0xff111827 | 0) : "#111827",
-  };
-  return origFn(origType, {
-    ...origProps,
-    __sidebarlyMdHl: true,
-    markdown: highlightedMarkdown,
-    md4cFlags: { ...existingFlags, highlight: true },
-    markdownStyle: { ...existingStyle, highlight: highlightStyle },
-  }) as ReactNode;
+  return (
+    <SidebarlyNativeHighlightMarkdownActive
+      origType={origType}
+      origProps={origProps}
+      origFn={origFn}
+      rawMarkdown={rawMarkdown}
+      hl={hl}
+    />
+  );
 }
 
 interface StreamItemLike {
@@ -551,7 +1402,9 @@ function scanInMemoryMatches(items: readonly unknown[], query: string): ChatSear
       ) {
         continue;
       }
-      const lower = meta.text.toLowerCase();
+      const visibleText = extractVisibleSearchText(meta.text);
+      if (!visibleText) continue;
+      const lower = visibleText.toLowerCase();
       const hits: Array<{ pos: number; len: number }> = [];
       for (const needle of needles) {
         let idx = lower.indexOf(needle, 0);
@@ -569,14 +1422,14 @@ function scanInMemoryMatches(items: readonly unknown[], query: string): ChatSear
         if (h.pos < lastEnd) continue;
         lastEnd = h.pos + h.len;
         const start = Math.max(0, h.pos - 32);
-        const end = Math.min(meta.text.length, h.pos + h.len + 48);
+        const end = Math.min(visibleText.length, h.pos + h.len + 48);
         out.push({
           seq: meta.seq ?? i,
           messageId: meta.messageId,
           itemType: meta.itemType || "assistant_message",
           occurrenceInMessage: occ,
-          matchedText: meta.text.slice(h.pos, h.pos + h.len),
-          snippet: meta.text.slice(start, end).replace(/\s+/g, " ").trim(),
+          matchedText: visibleText.slice(h.pos, h.pos + h.len),
+          snippet: visibleText.slice(start, end).replace(/\s+/g, " ").trim(),
         });
         occ += 1;
         if (out.length >= 500) break;
@@ -588,6 +1441,213 @@ function scanInMemoryMatches(items: readonly unknown[], query: string): ChatSear
   const phraseHits = run([lowerPhrase]);
   if (phraseHits.length > 0 || terms.length <= 1) return phraseHits;
   return run(terms);
+}
+
+const ROW_TEXT_IGNORED_KEYS = new Set([
+  "id",
+  "key",
+  "rowKey",
+  "messageId",
+  "clientMessageId",
+  "turnId",
+  "agentId",
+  "serverId",
+  "kind",
+  "type",
+  "role",
+  "provider",
+  "timestamp",
+  "createdAt",
+  "updatedAt",
+  "url",
+  "src",
+  "href",
+  "language",
+  "lang",
+  "itemType",
+  "status",
+  "source",
+  "pluginId",
+  "pluginItemId",
+  "itemKind",
+  "version",
+  "timelineCursor",
+]);
+
+function extractNativeRowSearchableText(raw: unknown): string {
+  if (!raw || typeof raw !== "object") return "";
+  const rec = raw as Record<string, unknown>;
+  // Plugin-transformed split chunks (e.g. Cleanly text/UI blocks) carry the entire unsplit
+  // message inside `source`; scan ONLY this chunk's own `data` payload so each chunk counts its own hits.
+  if (rec.kind === "plugin" && rec.data && typeof rec.data === "object") {
+    const data = rec.data as Record<string, unknown>;
+    if (typeof data.markdown === "string") return extractVisibleSearchText(data.markdown);
+    if (typeof data.text === "string") return extractVisibleSearchText(data.text);
+    if (typeof data.code === "string") {
+      // Cleanly UI block specs store code in `data.code`; strip url/src/href/Load(...) just like ```ui blocks.
+      return extractVisibleSearchText(`\`\`\`ui\n${data.code}\n\`\`\``);
+    }
+    const parts: string[] = [];
+    const visitData = (val: unknown, depth: number) => {
+      if (depth > 4 || parts.length >= 60 || val === null || val === undefined) return;
+      if (typeof val === "string") {
+        if (val.length >= 2) parts.push(val);
+        return;
+      }
+      if (Array.isArray(val)) {
+        for (const item of val) visitData(item, depth + 1);
+        return;
+      }
+      if (typeof val === "object") {
+        for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+          if (ROW_TEXT_IGNORED_KEYS.has(k)) continue;
+          visitData(v, depth + 1);
+        }
+      }
+    };
+    visitData(data, 0);
+    return extractVisibleSearchText(parts.join("\n"));
+  }
+  const meta = extractItemMeta(raw);
+  if (meta?.text) return extractVisibleSearchText(meta.text);
+  const parts: string[] = [];
+  const visit = (val: unknown, depth: number) => {
+    if (depth > 4 || parts.length >= 60 || val === null || val === undefined) return;
+    if (typeof val === "string") {
+      if (val.length >= 2) parts.push(val);
+      return;
+    }
+    if (Array.isArray(val)) {
+      for (const item of val) visit(item, depth + 1);
+      return;
+    }
+    if (typeof val === "object") {
+      for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+        if (ROW_TEXT_IGNORED_KEYS.has(k)) continue;
+        visit(v, depth + 1);
+      }
+    }
+  };
+  visit(raw, 0);
+  return extractVisibleSearchText(parts.join("\n"));
+}
+
+function findAllNativeListRowIndices(data: readonly unknown[], match: ChatSearchMatch): number[] {
+  const indices: number[] = [];
+
+  // Pass 1: exact messageId / altId match (collects ALL split chunks belonging to one message).
+  if (match.messageId) {
+    for (let i = 0; i < data.length; i += 1) {
+      const meta = extractItemMeta(data[i]);
+      if (meta && (meta.messageId === match.messageId || meta.altIds.includes(match.messageId))) {
+        indices.push(i);
+        continue;
+      }
+      const raw = data[i] as Record<string, unknown> | null | undefined;
+      if (raw && typeof raw === "object") {
+        if (raw.id === match.messageId || raw.key === match.messageId) {
+          indices.push(i);
+          continue;
+        }
+        if (typeof raw.rowKey === "string" && raw.rowKey.includes(match.messageId)) {
+          indices.push(i);
+        }
+      }
+    }
+    if (indices.length > 0) return indices;
+  }
+
+  // Pass 2: exact seq match.
+  if (typeof match.seq === "number" && match.seq >= 0) {
+    for (let i = 0; i < data.length; i += 1) {
+      const meta = extractItemMeta(data[i]);
+      if (meta?.seq !== null && meta?.seq === match.seq) {
+        indices.push(i);
+      }
+    }
+    if (indices.length > 0) return indices;
+  }
+
+  const single = findNativeListRowIndex(data, match);
+  return single >= 0 ? [single] : [];
+}
+
+function countVisibleHitsInRow(raw: unknown, regex: RegExp | null, coord?: NativeRowCoordinator): number {
+  if (coord && coord.slots.size > 0) {
+    return coord.getOrderedFlatHits().flat.length;
+  }
+  if (regex) {
+    const visible = extractNativeRowSearchableText(raw);
+    if (visible) {
+      const hits = collectHitsInPlainString(visible, regex);
+      if (hits.length > 0) return hits.length;
+    }
+  }
+  return 0;
+}
+
+function resolveNativeTargetRowAndLocalOcc(
+  data: readonly unknown[],
+  match: ChatSearchMatch,
+  regex: RegExp | null,
+  expectedCountInMessage: number,
+  mountedRows: ReadonlySet<NativeRowCoordinator>,
+): {
+  readonly targetRowIdx: number;
+  readonly localOcc: number;
+  readonly localExpected: number;
+} {
+  const rowIndices = findAllNativeListRowIndices(data, match);
+  if (rowIndices.length === 0) {
+    return {
+      targetRowIdx: -1,
+      localOcc: match.occurrenceInMessage,
+      localExpected: expectedCountInMessage,
+    };
+  }
+  if (rowIndices.length === 1) {
+    return {
+      targetRowIdx: rowIndices[0]!,
+      localOcc: match.occurrenceInMessage,
+      localExpected: expectedCountInMessage,
+    };
+  }
+
+  const coordByRowIdx = new Map<number, NativeRowCoordinator>();
+  for (const c of mountedRows) {
+    if (c.rowIndex >= 0) coordByRowIdx.set(c.rowIndex, c);
+  }
+
+  const rowCounts = rowIndices.map((rIdx) =>
+    countVisibleHitsInRow(data[rIdx], regex, coordByRowIdx.get(rIdx)),
+  );
+  const totalCount = rowCounts.reduce((acc, n) => acc + n, 0);
+
+  if (totalCount > 0) {
+    const clampedOcc = Math.min(totalCount - 1, Math.max(0, match.occurrenceInMessage));
+    let cursor = 0;
+    for (let i = 0; i < rowIndices.length; i += 1) {
+      const cnt = rowCounts[i]!;
+      if (cnt > 0 && clampedOcc < cursor + cnt) {
+        return {
+          targetRowIdx: rowIndices[i]!,
+          localOcc: clampedOcc - cursor,
+          localExpected: cnt,
+        };
+      }
+      cursor += cnt;
+    }
+  }
+
+  // Fallback if split row payloads are opaque: map occurrence proportionally across chunks.
+  const denom = Math.max(1, expectedCountInMessage - 1);
+  const frac = Math.min(1, Math.max(0, match.occurrenceInMessage / denom));
+  const chunkIdx = Math.min(rowIndices.length - 1, Math.round(frac * (rowIndices.length - 1)));
+  return {
+    targetRowIdx: rowIndices[chunkIdx]!,
+    localOcc: 0,
+    localExpected: 1,
+  };
 }
 
 function findNativeListRowIndex(data: readonly unknown[], match: ChatSearchMatch): number {
@@ -682,10 +1742,14 @@ function SidebarlyChatSearchHost({
   const theme = useChatSearchTheme();
   const isTargetAgent = Boolean(activeSearch && activeSearch.agentId === agentId);
 
+  const hostRootViewRef = useRef<MeasurableNativeNode | null>(null);
   const webScrollElRef = useRef<unknown>(null);
   const nativeListRef = useRef<NativeListRefLike | null>(null);
   const nativeListDataRef = useRef<readonly unknown[]>([]);
   const nativeDisengageFollowRef = useRef<(() => void) | null>(null);
+  const lastNativeScrollYRef = useRef<number>(0);
+  const lastNativeRowIdxRef = useRef<number>(-1);
+  const nativeRowsRef = useRef<Set<NativeRowCoordinator>>(new Set());
   const historyLoaderRef = useRef<{ hasOlderHistory: boolean; canLoadEarlier: boolean; onLoadEarlier: () => void } | null>(null);
   const itemsRef = useRef<readonly unknown[]>(items);
   itemsRef.current = items;
@@ -697,6 +1761,9 @@ function SidebarlyChatSearchHost({
   visibleIdsRef.current = visibleMessageIds;
 
   const [matches, setMatches] = useState<ChatSearchMatch[]>([]);
+  const matchesRef = useRef<ChatSearchMatch[]>(matches);
+  matchesRef.current = matches;
+  const reconciledMsgIdsRef = useRef<Set<string>>(new Set());
   const [loading, setLoading] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [currentIndex, setCurrentIndex] = useState(0);
@@ -715,6 +1782,19 @@ function SidebarlyChatSearchHost({
     }
   }, [items.length]);
 
+  // Suppress any pre-mounted top EdgeFade blackout gradient on cold boot / hot reload.
+  useEffect(() => {
+    if (Platform.OS === "web") return;
+    const run = () => hideMountedTopEdgeFades(hostRootViewRef.current);
+    run();
+    const t1 = setTimeout(run, 180);
+    const t2 = setTimeout(run, 750);
+    return () => {
+      clearTimeout(t1);
+      clearTimeout(t2);
+    };
+  }, [agentId]);
+
   const hostHandle = useRef<ChatSearchHostHandle>({
     setWebScrollEl(el) {
       webScrollElRef.current = el;
@@ -731,6 +1811,17 @@ function SidebarlyChatSearchHost({
     },
     setNativeDisengageFollow(fn) {
       nativeDisengageFollowRef.current = fn;
+    },
+    noteNativeScroll(offsetY) {
+      if (typeof offsetY === "number" && Number.isFinite(offsetY)) {
+        lastNativeScrollYRef.current = offsetY;
+      }
+    },
+    registerNativeRow(coord) {
+      nativeRowsRef.current.add(coord);
+      return () => {
+        nativeRowsRef.current.delete(coord);
+      };
     },
     setHistoryLoader(loader) {
       const prev = historyLoaderRef.current;
@@ -760,6 +1851,8 @@ function SidebarlyChatSearchHost({
     }
 
     let cancelled = false;
+    reconciledMsgIdsRef.current.clear();
+    lastNativeRowIdxRef.current = -1;
     setLoading(true);
     setLoadingOlder(false);
     setCurrentIndex(0);
@@ -850,13 +1943,19 @@ function SidebarlyChatSearchHost({
     const loadedInfo = findLoadedMatchInItems(pool, match);
     const msgId = loadedInfo.messageId;
 
+    const sameMessageCount = matches.filter(
+      (m) => (msgId && m.messageId === msgId) || m.seq === match.seq,
+    ).length;
+
     // Keep all visible occurrences highlighted even while older history pages are loading.
     if (Platform.OS === "web" && webScrollElRef.current) {
       syncWebSearchHighlightsOnly(webScrollElRef.current, {
         query: searchQuery,
         matchedText: match.matchedText,
+        snippet: match.snippet,
         messageId: msgId,
         occurrenceInMessage: match.occurrenceInMessage,
+        expectedCountInMessage: sameMessageCount,
       });
     }
 
@@ -944,27 +2043,91 @@ function SidebarlyChatSearchHost({
         }
       };
 
-      const runWebAlign = (): boolean =>
+      let activeOcc = match.occurrenceInMessage;
+      let activeExpected = sameMessageCount;
+      const runWebAlign = () =>
         scrollAndHighlightWebSearchMatch(webScrollElRef.current, {
           query: searchQuery,
           messageId: msgId,
           matchedText: match.matchedText,
-          occurrenceInMessage: match.occurrenceInMessage,
+          snippet: match.snippet,
+          occurrenceInMessage: activeOcc,
+          expectedCountInMessage: activeExpected,
         });
+
+      const reconcileWithRenderedDom = (res: ReturnType<typeof runWebAlign>) => {
+        if (!res.ok || !msgId || res.visibleCount <= 0) return;
+        if (reconciledMsgIdsRef.current.has(msgId)) return;
+        reconciledMsgIdsRef.current.add(msgId);
+
+        const curMatches = matchesRef.current;
+        let first = -1;
+        let last = -1;
+        for (let i = 0; i < curMatches.length; i += 1) {
+          const m = curMatches[i]!;
+          if (m.messageId === msgId || m.seq === match.seq) {
+            if (first === -1) first = i;
+            last = i;
+          }
+        }
+        if (first === -1) return;
+        const oldCount = last - first + 1;
+        if (oldCount === res.visibleCount) return;
+
+        const clampedPicked = Math.min(res.visibleCount - 1, Math.max(0, res.pickedIndex));
+        activeOcc = clampedPicked;
+        activeExpected = res.visibleCount;
+
+        const base = curMatches[first]!;
+        const replacement: ChatSearchMatch[] = res.visibleHits.map((hit, occ) => ({
+          seq: base.seq,
+          messageId: msgId,
+          itemType: base.itemType,
+          occurrenceInMessage: occ,
+          matchedText: hit.matchedText || base.matchedText,
+          snippet: hit.snippet || base.snippet,
+        }));
+        const nextMatches = [
+          ...curMatches.slice(0, first),
+          ...replacement,
+          ...curMatches.slice(last + 1),
+        ];
+        const nextIdx =
+          currentIndex >= first && currentIndex <= last
+            ? first + clampedPicked
+            : currentIndex > last
+              ? currentIndex + (res.visibleCount - oldCount)
+              : currentIndex;
+        // Mark the reconciled index already settled so React does not double-scroll.
+        pendingJumpRef.current = {
+          jumpKey: `${searchReqId}:${nextIdx}:${jumpRev}`,
+          pagesRequested: state.pagesRequested,
+          lastLoadAt: state.lastLoadAt,
+          settled: true,
+        };
+        matchesRef.current = nextMatches;
+        setMatches(nextMatches);
+        setCurrentIndex(nextIdx);
+      };
 
       kickVirtualizer();
       let frame = 0;
       const tryAlign = () => {
         if (cancelled) return;
         frame += 1;
-        if (runWebAlign()) {
+        const aligned = runWebAlign();
+        if (aligned.ok) {
           cleanupScroll();
           state.settled = true;
+          reconcileWithRenderedDom(aligned);
           // Settle passes after dynamic markdown/code blocks finish layout.
           for (const delay of [140, 320]) {
             timers.push(
               setTimeout(() => {
-                if (!cancelled) runWebAlign();
+                if (!cancelled) {
+                  const settledRes = runWebAlign();
+                  reconcileWithRenderedDom(settledRes);
+                }
               }, delay),
             );
           }
@@ -990,13 +2153,111 @@ function SidebarlyChatSearchHost({
       };
     }
 
-    // Phase 2 (Mobile iOS / Android): Disengage follow-bottom and center row at 50% viewport height.
+    // Phase 2 (Mobile iOS / Android): Center the EXACT active occurrence at 46% viewport height,
+    // supporting multi-row split assistant messages (intro + plugin UI card + footer) and intra-row stepping.
+    const nativeRegex = buildNativeHighlightRegex(searchQuery, match.matchedText).regex;
+    const targetNative = resolveNativeTargetRowAndLocalOcc(
+      nativeListDataRef.current,
+      { ...match, messageId: msgId },
+      nativeRegex,
+      sameMessageCount,
+      nativeRowsRef.current,
+    );
+
+    const findActiveNativeCoord = (targetRowIdx: number): NativeRowCoordinator | null => {
+      if (targetRowIdx >= 0) {
+        for (const coord of nativeRowsRef.current) {
+          if (coord.rowIndex === targetRowIdx) return coord;
+        }
+      }
+      for (const coord of nativeRowsRef.current) {
+        if (msgId && (coord.rowMsgId === msgId || coord.rowAltIds.includes(msgId))) {
+          return coord;
+        }
+        if (coord.rowSeq !== null && coord.rowSeq === match.seq) {
+          return coord;
+        }
+      }
+      return null;
+    };
+
+    const centerActiveNativeSlot = (
+      targetRowIdx: number,
+      onDone?: (centered: boolean, absDelta: number) => void,
+    ) => {
+      if (cancelled) return;
+      const coord = findActiveNativeCoord(targetRowIdx);
+      const rootNode = hostRootViewRef.current;
+      const hlSnap = highlightCtxValue.current;
+      if (!coord || !hlSnap || !rootNode?.measureInWindow) {
+        onDone?.(false, Number.POSITIVE_INFINITY);
+        return;
+      }
+      try {
+        rootNode.measureInWindow((_rx, ry, _rw, rh) => {
+          if (cancelled || rh <= 0) {
+            onDone?.(false, Number.POSITIVE_INFINITY);
+            return;
+          }
+          coord.measureAndCenterSlot(hlSnap, (slotRect) => {
+            if (cancelled || !slotRect) {
+              onDone?.(false, Number.POSITIVE_INFINITY);
+              return;
+            }
+            const desiredY = ry + rh * 0.46;
+            const slotMidY = slotRect.y + slotRect.height * 0.5;
+            const delta = slotMidY - desiredY;
+            const absDelta = Math.abs(delta);
+            // Reject wildly stale off-screen coordinates before scrollToIndex has settled.
+            if (absDelta > Math.max(rh * 3, 2400)) {
+              onDone?.(false, absDelta);
+              return;
+            }
+            const list = nativeListRef.current;
+            const st = list?.getState?.();
+            const currentScroll =
+              typeof st?.scroll === "number" && Number.isFinite(st.scroll)
+                ? st.scroll
+                : lastNativeScrollYRef.current;
+            if (absDelta > 14 && list?.scrollToOffset) {
+              const rawNext = Math.max(0, currentScroll + delta);
+              const maxScroll =
+                typeof st?.contentLength === "number" &&
+                typeof st?.scrollLength === "number" &&
+                st.contentLength > st.scrollLength
+                  ? st.contentLength - st.scrollLength
+                  : Number.POSITIVE_INFINITY;
+              const nextOffset = Math.min(maxScroll, rawNext);
+              try {
+                nativeDisengageFollowRef.current?.();
+                list.cancelScroll?.();
+                list.scrollToOffset({ offset: nextOffset, animated: false });
+                lastNativeScrollYRef.current = nextOffset;
+              } catch {
+                // Ignore scrollToOffset race.
+              }
+            }
+            onDone?.(true, absDelta);
+          });
+        });
+      } catch {
+        onDone?.(false, Number.POSITIVE_INFINITY);
+      }
+    };
+
     const jumpNative = (attempt: number) => {
       if (cancelled) return;
       const listRef = nativeListRef.current;
       const data = nativeListDataRef.current;
       const vp = viewportRefLatest.current?.current;
-      const rowIdx = findNativeListRowIndex(data, { ...match, messageId: msgId });
+      const resolved = resolveNativeTargetRowAndLocalOcc(
+        data,
+        { ...match, messageId: msgId },
+        nativeRegex,
+        sameMessageCount,
+        nativeRowsRef.current,
+      );
+      const rowIdx = resolved.targetRowIdx >= 0 ? resolved.targetRowIdx : targetNative.targetRowIdx;
 
       if (msgId) {
         try {
@@ -1017,8 +2278,23 @@ function SidebarlyChatSearchHost({
         } catch {
           // Ignore holdRow error.
         }
+
+        const activeCoord = findActiveNativeCoord(rowIdx);
+        const sameMountedRow =
+          rowIdx === lastNativeRowIdxRef.current &&
+          activeCoord !== null &&
+          activeCoord.slots.size > 0;
+
+        if (sameMountedRow) {
+          state.settled = true;
+          centerActiveNativeSlot(rowIdx);
+          timers.push(setTimeout(() => { if (!cancelled) centerActiveNativeSlot(rowIdx); }, 180));
+          return;
+        }
+
         const scrollRow = (idx: number) => {
           try {
+            nativeDisengageFollowRef.current?.();
             nativeListRef.current?.cancelScroll?.();
             nativeListRef.current?.scrollToIndex?.({
               index: idx,
@@ -1030,19 +2306,23 @@ function SidebarlyChatSearchHost({
           }
         };
         scrollRow(rowIdx);
+        lastNativeRowIdxRef.current = rowIdx;
         state.settled = true;
-        for (const delay of [140, 340]) {
-          timers.push(
-            setTimeout(() => {
-              if (cancelled) return;
-              const liveIdx = findNativeListRowIndex(nativeListDataRef.current, {
-                ...match,
-                messageId: findLoadedMatchInItems(nativeListDataRef.current, match).messageId,
-              });
-              if (liveIdx >= 0) scrollRow(liveIdx);
-            }, delay),
-          );
-        }
+
+        // Progressive settle loop handles LegendList dynamic height measurement across tall UI cards.
+        const settlePass = (pass: number) => {
+          if (cancelled || pass >= 4) return;
+          centerActiveNativeSlot(rowIdx, (centered, absDelta) => {
+            if (cancelled) return;
+            if (!centered) {
+              scrollRow(rowIdx);
+              timers.push(setTimeout(() => settlePass(pass + 1), 200));
+            } else if (absDelta > 28 && pass < 3) {
+              timers.push(setTimeout(() => settlePass(pass + 1), 180));
+            }
+          });
+        };
+        timers.push(setTimeout(() => settlePass(0), 180));
         return;
       }
 
@@ -1106,18 +2386,73 @@ function SidebarlyChatSearchHost({
   }, []);
 
   const arrowColor = canCycle ? theme.foreground : theme.foregroundMuted;
-  const activeMatchedText = matches[currentIndex]?.matchedText ?? searchQuery;
+  const activeMatch = matches[currentIndex] ?? null;
+  const activeMatchedText = activeMatch?.matchedText ?? searchQuery;
+  const activeSnippet = activeMatch?.snippet ?? "";
+  const activeResolved = activeMatch
+    ? findLoadedMatchInItems(
+        Platform.OS !== "web" && nativeListDataRef.current.length > 0
+          ? nativeListDataRef.current
+          : items,
+        activeMatch,
+      )
+    : { loaded: false, messageId: null };
+  const activeMessageId = activeResolved.messageId ?? activeMatch?.messageId ?? null;
+  const activeSeq = activeMatch ? activeMatch.seq : null;
+  const activeMessageCount = activeMatch
+    ? matches.filter(
+        (m) => (activeMessageId && m.messageId === activeMessageId) || m.seq === activeMatch.seq,
+      ).length
+    : 0;
   const highlightCtxValue = useRef<ChatSearchHighlightValue | null>(null);
   if (isTargetAgent && searchQuery) {
+    const prev = highlightCtxValue.current;
+    const built =
+      prev && prev.query === searchQuery && prev.activeMatchedText === activeMatchedText
+        ? { terms: prev.terms, regex: prev.regex }
+        : buildNativeHighlightRegex(searchQuery, activeMatchedText);
+    const nativeTarget =
+      Platform.OS !== "web" && activeMatch
+        ? resolveNativeTargetRowAndLocalOcc(
+            nativeListDataRef.current,
+            { ...activeMatch, messageId: activeMessageId },
+            built.regex,
+            activeMessageCount,
+            nativeRowsRef.current,
+          )
+        : null;
+    const activeRowIndex = nativeTarget ? nativeTarget.targetRowIdx : -1;
+    const activeOccurrenceInMessage = nativeTarget
+      ? nativeTarget.localOcc
+      : (activeMatch?.occurrenceInMessage ?? 0);
+    const activeExpectedCount = nativeTarget
+      ? nativeTarget.localExpected
+      : activeMessageCount;
+
     if (
-      !highlightCtxValue.current ||
-      highlightCtxValue.current.query !== searchQuery ||
-      highlightCtxValue.current.activeMatchedText !== activeMatchedText
+      !prev ||
+      prev.searchReqId !== searchReqId ||
+      prev.query !== searchQuery ||
+      prev.activeMatchedText !== activeMatchedText ||
+      prev.activeSnippet !== activeSnippet ||
+      prev.activeMessageId !== activeMessageId ||
+      prev.activeSeq !== activeSeq ||
+      prev.activeRowIndex !== activeRowIndex ||
+      prev.activeOccurrenceInMessage !== activeOccurrenceInMessage ||
+      prev.activeExpectedCount !== activeExpectedCount ||
+      prev.jumpRev !== jumpRev
     ) {
-      const built = buildNativeHighlightRegex(searchQuery, activeMatchedText);
       highlightCtxValue.current = {
+        searchReqId,
         query: searchQuery,
         activeMatchedText,
+        activeSnippet,
+        activeMessageId,
+        activeSeq,
+        activeRowIndex,
+        activeOccurrenceInMessage,
+        activeExpectedCount,
+        jumpRev,
         terms: built.terms,
         regex: built.regex,
       };
@@ -1129,7 +2464,13 @@ function SidebarlyChatSearchHost({
   return (
     <ChatSearchHostContext.Provider value={hostHandle}>
       <ChatSearchHighlightContext.Provider value={highlightCtxValue.current}>
-        <View style={{ flex: 1, minHeight: 0, position: "relative" }}>
+        <View
+          collapsable={false}
+          ref={(node) => {
+            hostRootViewRef.current = (node as unknown as MeasurableNativeNode | null) ?? null;
+          }}
+          style={{ flex: 1, minHeight: 0, position: "relative" }}
+        >
           {children}
           {isTargetAgent ? (
             <View
@@ -1317,6 +2658,54 @@ function SidebarlyScrollCaptureWrapper({
       ? (origProps.onScrollBeginDrag as (event: unknown) => void)
       : undefined;
 
+  const origOnScrollLatest = useRef<((event: unknown) => void) | undefined>(
+    typeof origProps.onScroll === "function"
+      ? (origProps.onScroll as (event: unknown) => void)
+      : undefined,
+  );
+  origOnScrollLatest.current =
+    typeof origProps.onScroll === "function"
+      ? (origProps.onScroll as (event: unknown) => void)
+      : undefined;
+
+  const origRenderItemLatest = useRef<((info: Record<string, unknown>) => ReactNode) | undefined>(
+    typeof origProps.renderItem === "function"
+      ? (origProps.renderItem as (info: Record<string, unknown>) => ReactNode)
+      : undefined,
+  );
+  origRenderItemLatest.current =
+    typeof origProps.renderItem === "function"
+      ? (origProps.renderItem as (info: Record<string, unknown>) => ReactNode)
+      : undefined;
+
+  const handleNativeScroll = useCallback((ev: unknown) => {
+    const y = (ev as { nativeEvent?: { contentOffset?: { y?: number } } } | null)?.nativeEvent
+      ?.contentOffset?.y;
+    if (typeof y === "number") {
+      hostRef.current?.noteNativeScroll(y);
+    }
+    origOnScrollLatest.current?.(ev);
+  }, []);
+
+  const wrappedRenderItem = useCallback((info: Record<string, unknown>) => {
+    const rendered = origRenderItemLatest.current?.(info);
+    const meta = extractItemMeta(info?.item);
+    const rowIndex = typeof info?.index === "number" ? info.index : -1;
+    if (!meta || (!meta.messageId && meta.seq === null)) {
+      return rendered;
+    }
+    return (
+      <ChatSearchRowScope
+        rowIndex={rowIndex}
+        rowMsgId={meta.messageId}
+        rowAltIds={meta.altIds.length > 0 ? meta.altIds : EMPTY_STRING_LIST}
+        rowSeq={meta.seq}
+      >
+        {rendered}
+      </ChatSearchRowScope>
+    );
+  }, []);
+
   if (!isWebDiv && host && Array.isArray(origProps.data)) {
     host.setNativeListData(origProps.data as readonly unknown[]);
   }
@@ -1342,9 +2731,18 @@ function SidebarlyScrollCaptureWrapper({
     [isWebDiv],
   );
 
+  if (isWebDiv) {
+    return origFn(origType, {
+      ...origProps,
+      ref: mergedRef,
+    }) as ReactNode;
+  }
+
   return origFn(origType, {
     ...origProps,
     ref: mergedRef,
+    onScroll: handleNativeScroll,
+    ...(typeof origProps.renderItem === "function" ? { renderItem: wrappedRenderItem } : {}),
   }) as ReactNode;
 }
 
@@ -1450,14 +2848,21 @@ export function installSidebarlyChatSearchNav(options: {
   const store = getStore();
   store.ownSearchMatches = options.ownSearchMatches;
   store.getOwnHostId = options.getOwnHostId;
+  const removeWebEdgeFadePatch = installWebTopEdgeFadePatch();
 
   const rt = resolveMutableJsxRuntime();
   if (!rt) {
     return () => {
+      removeWebEdgeFadePatch();
       clearChatSearch();
     };
   }
   const handler: PatchHandler = (orig, origJsx, type, props, key) => {
+    // Remove Paseo's top EdgeFade blackout gradient below floating mobile headers & sidebar top scrim.
+    if (typeof type !== "string" && isTopEdgeFadeProps(props)) {
+      return null;
+    }
+
     if (isChatFindProps(type, props)) {
       const innerEl = orig(type, props, key);
       return origJsx(
@@ -1514,35 +2919,30 @@ export function installSidebarlyChatSearchNav(options: {
       );
     }
 
-    // Native (iOS / Android) word highlighting while search widget is open (zero cost when closed).
+    // Native (iOS / Android) word highlighting (1-hook passthrough when search is closed;
+    // wrapping unconditionally ensures memoized plugin cards highlight immediately on open chats).
     if (
       Platform.OS !== "web" &&
       type === Text &&
-      getStore().active !== null &&
       !("__sidebarlyHl" in props) &&
       !(typeof props.testID === "string" && props.testID.startsWith("sidebarly-chat-search-")) &&
       (typeof props.children === "string" || Array.isArray(props.children))
     ) {
-      const q = getStore().active?.query ?? "";
-      const quickTerms = q.trim().toLowerCase().split(/\s+/).filter(Boolean);
-      if (textMayContainTerm(props.children, quickTerms)) {
-        return origJsx(
-          SidebarlyNativeHighlightText,
-          {
-            origType: type,
-            origProps: props,
-            origFn: orig,
-            origJsx,
-          },
-          key,
-        );
-      }
+      return origJsx(
+        SidebarlyNativeHighlightText,
+        {
+          origType: type,
+          origProps: props,
+          origFn: orig,
+          origJsx,
+        },
+        key,
+      );
     }
 
     // Native (iOS / Android) EnrichedMarkdown highlighting via built-in MD4C `==...==` highlight spans.
     if (
       Platform.OS !== "web" &&
-      getStore().active !== null &&
       typeof type !== "string" &&
       type !== SidebarlyNativeHighlightMarkdown &&
       typeof props.markdown === "string" &&
@@ -1574,6 +2974,7 @@ export function installSidebarlyChatSearchNav(options: {
     existing.handlers.push({ id, fn: handler });
     existing.active = true;
     return () => {
+      removeWebEdgeFadePatch();
       existing.handlers = existing.handlers.filter((h) => h.id !== id);
       existing.active = existing.handlers.length > 0;
       if (!existing.active) clearChatSearch();
@@ -1619,6 +3020,7 @@ export function installSidebarlyChatSearchNav(options: {
   }
 
   return () => {
+    removeWebEdgeFadePatch();
     state.handlers = state.handlers.filter((h) => h.id !== 1);
     state.active = state.handlers.length > 0;
     if (!state.active) clearChatSearch();

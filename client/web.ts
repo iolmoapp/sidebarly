@@ -1237,15 +1237,58 @@ interface WebSearchGlobals {
 const SEARCH_ALL_HIGHLIGHT_NAME = "sidebarly-chat-search-all";
 const SEARCH_ACTIVE_HIGHLIGHT_NAME = "sidebarly-chat-search";
 const SEARCH_HIGHLIGHT_STYLE_ID = "sidebarly-chat-search-highlight-style";
+const TOP_EDGE_FADE_STYLE_ID = "sidebarly-no-top-edge-fade-style";
 const SEARCH_IGNORED_ANCESTOR_SELECTOR =
-  '[data-testid="sidebarly-chat-search-widget"], [data-paseo-markdown-ignore="true"], [aria-hidden="true"], .katex-mathml, annotation, annotation-xml, button, [role="button"], svg, script, style';
+  '[data-testid="sidebarly-chat-search-widget"], [data-testid="forkly-user-message-nav"], [data-paseo-markdown-ignore="true"], [aria-hidden="true"], .katex-mathml, annotation, annotation-xml, svg, script, style';
+
+/**
+ * Hides Paseo's top EdgeFade blackout scrim below floating headers and at the top of the sidebar
+ * on Web / Desktop even if already mounted prior to plugin load.
+ */
+export function installWebTopEdgeFadePatch(): () => void {
+  if (Platform.OS !== "web") return () => {};
+  const doc = document as unknown as WebSearchDocument | undefined;
+  if (!doc || typeof doc.getElementById !== "function" || typeof doc.createElement !== "function") {
+    return () => {};
+  }
+  const css = [
+    '[data-testid="sidebar-top-scrim"] { display: none !important; opacity: 0 !important; }',
+    'div:has(> svg linearGradient[id^="edge-fade-"][y1="0%"][y2="100%"]) { display: none !important; opacity: 0 !important; }',
+  ].join("\n");
+  let style = doc.getElementById(TOP_EDGE_FADE_STYLE_ID) as
+    | (WebElement & { id?: string; textContent?: string | null })
+    | null;
+  if (!style) {
+    style = doc.createElement("style");
+    style.id = TOP_EDGE_FADE_STYLE_ID;
+    doc.head?.appendChild?.(style);
+  }
+  style.textContent = css;
+  return () => {
+    try {
+      doc.getElementById?.(TOP_EDGE_FADE_STYLE_ID)?.remove?.();
+    } catch {
+      // Ignore cleanup error.
+    }
+  };
+}
 
 interface ActiveWebHighlightSpec {
   scroller: WebElement;
   query: string;
   matchedText: string;
+  snippet?: string;
   messageId: string | null;
   occurrenceInMessage: number;
+  expectedCountInMessage?: number;
+}
+
+export interface WebSearchAlignResult {
+  readonly ok: boolean;
+  readonly messageId: string | null;
+  readonly visibleCount: number;
+  readonly pickedIndex: number;
+  readonly visibleHits: ReadonlyArray<{ readonly matchedText: string; readonly snippet: string }>;
 }
 
 let activeHighlightSpec: ActiveWebHighlightSpec | null = null;
@@ -1361,11 +1404,18 @@ function buildSearchRegexes(query: string, matchedText?: string): RegExp[] {
   return regexes;
 }
 
+interface WebTextRangeHit {
+  readonly range: WebSearchRange;
+  readonly rect: WebRect;
+  readonly matchedText: string;
+  readonly snippet: string;
+}
+
 function findAllTextRangesInElement(
   root: WebElement,
   query: string,
   matchedText?: string,
-): Array<{ range: WebSearchRange; rect: WebRect }> {
+): WebTextRangeHit[] {
   const doc = document as unknown as WebSearchDocument | undefined;
   if (!doc || typeof doc.createTreeWalker !== "function" || typeof doc.createRange !== "function") {
     return [];
@@ -1407,7 +1457,7 @@ function findAllTextRangesInElement(
   }
   if (hits.length === 0) return [];
 
-  const out: Array<{ range: WebSearchRange; rect: WebRect }> = [];
+  const out: WebTextRangeHit[] = [];
   let nodeIdx = 0;
   for (const hit of hits) {
     while (nodeIdx < textNodes.length && textNodes[nodeIdx]!.end <= hit.start) {
@@ -1426,7 +1476,14 @@ function findAllTextRangesInElement(
       range.setStart(startNode.node, hit.start - startNode.start);
       range.setEnd(endNode.node, hit.end - endNode.start);
       const rect = range.getBoundingClientRect();
-      out.push({ range, rect });
+      const s = Math.max(0, hit.start - 32);
+      const e = Math.min(combined.length, hit.end + 48);
+      out.push({
+        range,
+        rect,
+        matchedText: combined.slice(hit.start, hit.end),
+        snippet: combined.slice(s, e).replace(/\s+/g, " ").trim(),
+      });
     } catch {
       // Skip invalid range.
     }
@@ -1434,17 +1491,87 @@ function findAllTextRangesInElement(
   return out;
 }
 
+function normalizeSnippetWords(value: string): string[] {
+  return value
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim()
+    .split(/\s+/)
+    .filter((w) => w.length >= 2);
+}
+
+function pickTargetRangeIndex(
+  targetRanges: ReadonlyArray<{ row: WebElement; hit: WebTextRangeHit }>,
+  occurrenceInMessage: number,
+  snippet?: string,
+  expectedCountInMessage?: number,
+): number {
+  const n = targetRanges.length;
+  if (n <= 1) return 0;
+
+  // Fast path: server count matches DOM count 1-to-1 -> exact index.
+  if (
+    expectedCountInMessage === n &&
+    occurrenceInMessage >= 0 &&
+    occurrenceInMessage < n
+  ) {
+    return occurrenceInMessage;
+  }
+
+  // When server count differs from rendered DOM count (e.g. plugin cards / hidden syntax),
+  // disambiguate using surrounding snippet word overlap before falling back to proportional index.
+  if (snippet && snippet.trim().length >= 4) {
+    const wantWords = normalizeSnippetWords(snippet);
+    if (wantWords.length > 0) {
+      let bestIdx = -1;
+      let bestScore = 0;
+      let tied = false;
+      for (let i = 0; i < n; i += 1) {
+        const domSnippet = targetRanges[i]!.hit.snippet;
+        const domWords = new Set(normalizeSnippetWords(domSnippet));
+        let score = 0;
+        for (const w of wantWords) {
+          if (domWords.has(w)) score += w.length;
+        }
+        if (score > bestScore) {
+          bestScore = score;
+          bestIdx = i;
+          tied = false;
+        } else if (score === bestScore && score > 0) {
+          tied = true;
+        }
+      }
+      if (bestIdx >= 0 && bestScore > 0 && !tied) {
+        return bestIdx;
+      }
+    }
+  }
+
+  if (occurrenceInMessage <= 0) return 0;
+  if (expectedCountInMessage && expectedCountInMessage > 1) {
+    const ratio = Math.min(1, Math.max(0, occurrenceInMessage / (expectedCountInMessage - 1)));
+    return Math.min(n - 1, Math.max(0, Math.round(ratio * (n - 1))));
+  }
+  return occurrenceInMessage < n ? occurrenceInMessage : n - 1;
+}
+
 function paintActiveWebHighlights(spec: ActiveWebHighlightSpec): {
-  activeRange: { range: WebSearchRange; rect: WebRect } | null;
+  activeRange: WebTextRangeHit | null;
   targetRow: WebElement | null;
+  visibleCount: number;
+  pickedIndex: number;
+  visibleHits: ReadonlyArray<{ readonly matchedText: string; readonly snippet: string }>;
 } {
-  const { scroller, query, matchedText, messageId, occurrenceInMessage } = spec;
+  const { scroller, query, matchedText, snippet, messageId, occurrenceInMessage, expectedCountInMessage } = spec;
   if (typeof scroller.querySelectorAll !== "function") {
-    return { activeRange: null, targetRow: null };
+    return { activeRange: null, targetRow: null, visibleCount: 0, pickedIndex: 0, visibleHits: [] };
   }
 
   let targetRow: WebElement | null = null;
-  let activeRange: { range: WebSearchRange; rect: WebRect } | null = null;
+  let activeRange: WebTextRangeHit | null = null;
+  let visibleCount = 0;
+  let pickedIndex = 0;
+  let visibleHits: Array<{ matchedText: string; snippet: string }> = [];
   const allRanges: WebSearchRange[] = [];
   const seenRows = new Set<WebElement>();
 
@@ -1452,7 +1579,7 @@ function paintActiveWebHighlights(spec: ActiveWebHighlightSpec): {
   if (messageId) {
     const escaped = escapeAttrValue(messageId);
     const directMatches = scroller.querySelectorAll(`[data-message-id="${escaped}"]`);
-    const targetRanges: Array<{ row: WebElement; hit: { range: WebSearchRange; rect: WebRect } }> = [];
+    const targetRanges: Array<{ row: WebElement; hit: WebTextRangeHit }> = [];
     for (let i = 0; i < directMatches.length; i += 1) {
       const candidate = directMatches[i];
       if (!candidate) continue;
@@ -1464,12 +1591,19 @@ function paintActiveWebHighlights(spec: ActiveWebHighlightSpec): {
         targetRanges.push({ row: candidate, hit });
       }
     }
+    visibleCount = targetRanges.length;
+    visibleHits = targetRanges.map((tr) => ({
+      matchedText: tr.hit.matchedText,
+      snippet: tr.hit.snippet,
+    }));
     if (targetRanges.length > 0) {
-      const pickedIdx =
-        occurrenceInMessage >= 0 && occurrenceInMessage < targetRanges.length
-          ? occurrenceInMessage
-          : targetRanges.length - 1;
-      const picked = targetRanges[pickedIdx]!;
+      pickedIndex = pickTargetRangeIndex(
+        targetRanges,
+        occurrenceInMessage,
+        snippet,
+        expectedCountInMessage,
+      );
+      const picked = targetRanges[pickedIndex]!;
       targetRow = picked.row;
       activeRange = picked.hit;
     }
@@ -1478,7 +1612,7 @@ function paintActiveWebHighlights(spec: ActiveWebHighlightSpec): {
   // 2. Highlight every other visible occurrence across mounted rows (never stealing targetRow
   //    when a specific messageId was requested and isn't mounted yet!).
   const rows = scroller.querySelectorAll("[data-message-id], [data-history-row-id]");
-  const fallbackTargets: Array<{ row: WebElement; hit: { range: WebSearchRange; rect: WebRect } }> = [];
+  const fallbackTargets: Array<{ row: WebElement; hit: WebTextRangeHit }> = [];
   for (let i = 0; i < rows.length; i += 1) {
     const row = rows[i];
     if (!row || seenRows.has(row)) continue;
@@ -1493,11 +1627,13 @@ function paintActiveWebHighlights(spec: ActiveWebHighlightSpec): {
   }
 
   if (!messageId && fallbackTargets.length > 0) {
-    const pickedIdx =
-      occurrenceInMessage >= 0 && occurrenceInMessage < fallbackTargets.length
-        ? occurrenceInMessage
-        : fallbackTargets.length - 1;
-    const picked = fallbackTargets[pickedIdx]!;
+    pickedIndex = pickTargetRangeIndex(
+      fallbackTargets,
+      occurrenceInMessage,
+      snippet,
+      expectedCountInMessage,
+    );
+    const picked = fallbackTargets[pickedIndex]!;
     targetRow = picked.row;
     activeRange = picked.hit;
   }
@@ -1521,7 +1657,7 @@ function paintActiveWebHighlights(spec: ActiveWebHighlightSpec): {
     // Ignore CSS highlight errors.
   }
 
-  return { activeRange, targetRow };
+  return { activeRange, targetRow, visibleCount, pickedIndex, visibleHits };
 }
 
 function ensurePersistentHighlightObserver(spec: ActiveWebHighlightSpec): void {
@@ -1559,8 +1695,10 @@ export function syncWebSearchHighlightsOnly(
   options: {
     readonly query: string;
     readonly matchedText: string;
+    readonly snippet?: string;
     readonly messageId: string | null;
     readonly occurrenceInMessage: number;
+    readonly expectedCountInMessage?: number;
   },
 ): void {
   if (Platform.OS !== "web" || !scrollEl || typeof scrollEl !== "object") return;
@@ -1569,8 +1707,10 @@ export function syncWebSearchHighlightsOnly(
     scroller,
     query: options.query,
     matchedText: options.matchedText,
+    snippet: options.snippet,
     messageId: options.messageId,
     occurrenceInMessage: options.occurrenceInMessage,
+    expectedCountInMessage: options.expectedCountInMessage,
   };
   paintActiveWebHighlights(spec);
   ensurePersistentHighlightObserver(spec);
@@ -1582,38 +1722,50 @@ export function scrollAndHighlightWebSearchMatch(
     readonly query?: string;
     readonly messageId: string | null;
     readonly matchedText: string;
+    readonly snippet?: string;
     readonly occurrenceInMessage: number;
+    readonly expectedCountInMessage?: number;
   },
-): boolean {
-  if (Platform.OS !== "web" || !scrollEl || typeof scrollEl !== "object") return false;
+): WebSearchAlignResult {
+  const empty: WebSearchAlignResult = {
+    ok: false,
+    messageId: options.messageId,
+    visibleCount: 0,
+    pickedIndex: 0,
+    visibleHits: [],
+  };
+  if (Platform.OS !== "web" || !scrollEl || typeof scrollEl !== "object") return empty;
   const scroller = scrollEl as WebElement & {
     scrollTop?: number;
     scrollHeight?: number;
     clientHeight?: number;
   };
   if (typeof scroller.querySelectorAll !== "function" || typeof scroller.getBoundingClientRect !== "function") {
-    return false;
+    return empty;
   }
 
   const spec: ActiveWebHighlightSpec = {
     scroller,
     query: options.query ?? options.matchedText,
     matchedText: options.matchedText,
+    snippet: options.snippet,
     messageId: options.messageId,
     occurrenceInMessage: options.occurrenceInMessage,
+    expectedCountInMessage: options.expectedCountInMessage,
   };
 
-  const { activeRange, targetRow } = paintActiveWebHighlights(spec);
+  const { activeRange, targetRow, visibleCount, pickedIndex, visibleHits } =
+    paintActiveWebHighlights(spec);
   ensurePersistentHighlightObserver(spec);
 
-  // If a specific messageId was requested and isn't mounted yet, return false so the caller
+  // If a specific messageId was requested and isn't mounted yet, return ok=false so the caller
   // waits for virtualizer mount or loads earlier history instead of scrolling to a wrong row.
-  if (!targetRow && !activeRange) return false;
+  if (!targetRow && !activeRange) return empty;
   const rowRect = targetRow?.getBoundingClientRect?.() ?? null;
-  if (targetRow && (!rowRect || rowRect.height <= 0)) return false;
+  if (targetRow && (!rowRect || rowRect.height <= 0)) return empty;
 
   const containerRect = scroller.getBoundingClientRect();
-  if (containerRect.height <= 0) return false;
+  if (containerRect.height <= 0) return empty;
 
   const focusRect =
     activeRange && (activeRange.rect.height > 0 || activeRange.rect.width > 0)
@@ -1633,5 +1785,11 @@ export function scrollAndHighlightWebSearchMatch(
     }
   }
 
-  return true;
+  return {
+    ok: true,
+    messageId: options.messageId,
+    visibleCount,
+    pickedIndex,
+    visibleHits,
+  };
 }

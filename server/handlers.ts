@@ -24,6 +24,7 @@ import type {
   unarchiveWorkspaceSessionsRpc,
 } from "../shared/rpc";
 import { maxIso, resolveServerAgentPromptAt, toIsoString } from "../shared/activity";
+import { extractVisibleSearchText } from "../shared/search-text";
 import { resolvePaseoHome, type LocalDaemonClient, type LocalDaemonPool } from "./local-daemon";
 
 const MAX_ACTIVE_WORKSPACE_PAGES = 5;
@@ -1516,9 +1517,10 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
         const out: ChatSearchMatch[] = [];
         for (const cand of poolCandidates) {
           if (out.length >= MAX_MATCHES) break;
+          const visibleText = extractVisibleSearchText(cand.text);
           const haystack = useNormalizedText
-            ? normalizeForMarkdownSearch(cand.text)
-            : cand.text;
+            ? normalizeForMarkdownSearch(visibleText)
+            : visibleText;
           const lower = haystack.toLowerCase();
           const hits: Array<{ pos: number; len: number }> = [];
           for (const needle of needles) {
@@ -1563,7 +1565,7 @@ export function createHandlers(pool: LocalDaemonPool, notifyArchivedChanged: () 
       if (matches.length === 0 && terms.length > 1) {
         // Prefer messages that contain every term; skip tiny <=2-char filler tokens when longer ones exist.
         const allTermsPool = candidates.filter((c) => {
-          const lower = c.text.toLowerCase();
+          const lower = extractVisibleSearchText(c.text).toLowerCase();
           return terms.every((t) => lower.includes(t));
         });
         const meaningfulTerms = terms.filter((t) => t.length >= 3);
